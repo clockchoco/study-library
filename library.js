@@ -11,10 +11,11 @@ const questions = [], byId = new Map(), records = new Map();
 const order = [
   '언어논리', '자료해석', '상황판단', '컴퓨터구조', '운영체제', '자료구조', '알고리즘', '프로그래밍언어',
   '데이터베이스', '소프트웨어공학', '네트워크', '정보보호', '인공지능·데이터분석', '최신IT·정보시스템',
-  '의사소통능력', '수리능력', '문제해결능력', '자기관리능력', '대인관계능력', '디지털능력', '직업윤리'
+  '의사소통능력', '수리능력', '문제해결능력', '자기관리능력', '대인관계능력', '디지털능력', '직업윤리',
+  '[구체계 보완] 자원관리능력', '[구체계 보완] 조직이해능력', '[구체계 보완] 기술능력'
 ];
 const glyphs = ['Aa', '▥', '◇', '⌘', '⊞', '⌬', 'ƒ', '{ }', '▤', '⎔', '◎', '◈', '✧', '▦',
-  '≡', '∑', '❖', '◔', '⋈', '⬡', '◈'];
+  '≡', '∑', '❖', '◔', '⋈', '⬡', '◈', '▣', '◫', '⌘'];
 const circledNums = ['①', '②', '③', '④', '⑤'];
 const stateNames = {
   empty: '미풀이',
@@ -294,9 +295,19 @@ function scopeForPath(path) {
   path.forEach((name, index) => { result[rangeFields[index]] = name; });
   return result;
 }
+function formatRangeTitle(name) {
+  const token = '[구체계 보완] ';
+  const pos = name.indexOf(token);
+  if (pos < 0) return esc(name);
+  const before = name.slice(0, pos);
+  const after = name.slice(pos + token.length);
+  return `${esc(before)}<span class="range-legacy-pill">구체계 보완</span>${esc(after)}`;
+}
 function rangeRows(items, parentPath) {
   const field = rangeFields[parentPath.length];
   const labels = rangeLabels(parentPath[0]);
+  const isNcsRoot = parentPath.length === 1 && parentPath[0] === 'NCS 모듈형';
+  let mainHeadShown = false, legacyHeadShown = false;
   return rangeNames(items, field).map(name => {
     const path = [...parentPath, name];
     const members = items.filter(q => q[field] === name);
@@ -307,14 +318,26 @@ function rangeRows(items, parentPath) {
     const counts = [`정답 ${fmt(s.right)}`, `오답 ${fmt(s.wrong)}`];
     if (s.pending) counts.push(`채점 대기 ${fmt(s.pending)}`);
     if (children.length) counts.unshift(`${fmt(children.length)}개 ${labels[childField]}`);
+    const isLegacyArea = path.length === 2 && name.startsWith('[구체계 보완]');
     const markIndex = order.indexOf(name);
+    const markTone = isLegacyArea ? 'amber' : ['sage','blue','clay','plum','wheat'][markIndex % 5];
     const mark = path.length === 2 && markIndex >= 0
-      ? `<span class="subject-mark ${['sage','blue','clay','plum','wheat'][markIndex % 5]}" aria-hidden="true">${esc(glyphs[markIndex])}</span>` : '';
-    const label = `${mark}<span class="range-title"><strong>${esc(name)}</strong><small>${counts.join(' · ')}</small></span>`;
+      ? `<span class="subject-mark ${markTone}" aria-hidden="true">${esc(glyphs[markIndex])}</span>` : '';
+    const label = `${mark}<span class="range-title"><strong>${formatRangeTitle(name)}</strong><small>${counts.join(' · ')}</small></span>`;
     const existingLeafGoal = goals && path.length === 4 ? goals.findDefByScope(scopeForPath(path)) : null;
     const leafGoalBtn = goals && path.length === 4
       ? `<button class="goal-leaf-btn ${existingLeafGoal ? 'is-set' : ''}" data-goal-leaf aria-label="${esc(name)} 일일 목표 ${existingLeafGoal ? '수정' : '추가'}">${existingLeafGoal ? `목표 ${fmt(existingLeafGoal.target)}` : '목표 +'}</button>` : '';
-    return `<div class="range-row" data-path="${esc(JSON.stringify(path))}" data-depth="${path.length - 2}">
+    let sectionHead = '';
+    if (isNcsRoot) {
+      if (!isLegacyArea && !mainHeadShown) {
+        mainHeadShown = true;
+        sectionHead = '<div class="range-section-head"><span>2026 직업공통능력 · 메인 7개 영역</span></div>';
+      } else if (isLegacyArea && !legacyHeadShown) {
+        legacyHeadShown = true;
+        sectionHead = '<div class="range-section-head legacy"><span>과도기 보완 영역 · (구)직업기초능력 폐지 3개 영역</span></div>';
+      }
+    }
+    return `${sectionHead}<div class="range-row${isLegacyArea ? ' is-legacy-area' : ''}" data-path="${esc(JSON.stringify(path))}" data-depth="${path.length - 2}">
       ${children.length ? `<button class="range-label" data-expand-range aria-expanded="${open}" aria-label="${esc(name)} ${labels[childField]} ${open ? '접기' : '보기'}">${label}<span class="range-chevron" aria-hidden="true">${open ? '▾' : '▸'}</span></button>` : `<div class="range-label">${label}</div>`}
       <div class="range-progress">${scopeCounts(s, 'range')}${meter(s)}</div>
       <div class="range-actions"><button class="soft" data-start-range aria-label="${esc(name)} 풀기">풀기</button>${leafGoalBtn}

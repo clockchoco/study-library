@@ -3051,3 +3051,49 @@ dialog[data-kind="goals"] {
     padding:14px;
   }
 }
+
+/* NCS Main 7 vs Legacy Transition 3 Visual Separation */
+.range-section-head {
+  padding:9px 20px;
+  background:#eff3e8;
+  border-bottom:1px solid var(--line);
+  font-size:12px;
+  font-weight:750;
+  color:var(--forest);
+  letter-spacing:-.01em;
+}
+
+.range-section-head:first-child {
+  border-radius:13px 13px 0 0;
+}
+
+.range-section-head.legacy {
+  background:#f9efe4;
+  border-top:2px solid #e6cdb2;
+  color:#8f4a21;
+}
+
+.range-row.is-legacy-area {
+  background:#fffaf4;
+}
+
+.subject-mark.amber {
+  background:#f7e6d2;
+  color:#8f4a21;
+}
+
+.range-legacy-pill {
+  display:inline-flex;
+  align-items:center;
+  vertical-align:1px;
+  margin-right:6px;
+  padding:1px 7px;
+  border-radius:999px;
+  font-size:11px;
+  font-weight:750;
+  line-height:1.45;
+  background:#fbf0e6;
+  color:#8f4a21;
+  border:1px solid #e8c7a9;
+  letter-spacing:0;
+}
