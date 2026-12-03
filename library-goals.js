@@ -852,7 +852,7 @@
       day.items = day.items.filter(it => {
         if (!it.auto && (removedLegacyIds.has(it.id) || isLegacyV1Preset(it))) {
           const ev = evalItem(it);
-          if (ev.current === 0 && ev.manualDelta === 0 && !ev.done) {
+          if (it.manualDelta === 0 && it.manualDone === null && !ev.done) {
             dayChanged = true;
             return false;
           }
