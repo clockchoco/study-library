@@ -1863,9 +1863,17 @@ async function boot() {
       if (window.LibrarySyncConfigGate && savedProfile) await window.LibrarySyncConfigGate.unlock(savedProfile);
       syncReady = true;
       if (savedProfile) main.innerHTML = '<p class="loading" role="status">저장된 진도를 불러오는 중입니다…</p>';
-      await sync.start({snapshot: deviceSnapshot, onApply: applyDeviceChanges, onStatus: setSyncState});
+      await Promise.race([
+        sync.start({snapshot: deviceSnapshot, onApply: applyDeviceChanges, onStatus: setSyncState}),
+        new Promise(resolve => setTimeout(resolve, 8000))
+      ]);
       if (profile && profile !== sync.code()) {
-        try { await connectDevice(profile, true); }
+        try {
+          await Promise.race([
+            connectDevice(profile, true),
+            new Promise(resolve => setTimeout(resolve, 8000))
+          ]);
+        }
         catch { setSyncState('offline'); toast('기기 연결을 마치지 못했습니다. 개인 링크를 다시 열어 주세요.'); }
       }
     }

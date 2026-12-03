@@ -645,7 +645,7 @@
   }
 
   function buildVirtualToday(today) {
-    if (cachedVirtual && cachedVirtual.date === today) {
+    if (cachedVirtual && cachedVirtual.date === today && cachedVirtual.day) {
       const copy = cloneDay(cachedVirtual.day);
       const solved = collectSeededTodaySolved(today);
       Object.assign(copy.solved, solved);
@@ -670,11 +670,25 @@
     return {...day, virtual: true};
   }
 
+  function withMissingAutoPlan(day, today) {
+    if (day.date !== today || !settings.autoEnabled) return day;
+    if (day.items.some(it => it.auto)) return day;
+    const autoItems = cachedVirtual?.date === today && cachedVirtual.autoItems
+      ? cachedVirtual.autoItems.map(it => ({...it, link: {...it.link}}))
+      : buildAutoPlanItems(today, day.solved);
+    if (!autoItems.length) return day;
+    cachedVirtual = {date: today, day: cachedVirtual?.day || null, autoItems: autoItems.map(it => ({...it, link: {...it.link}}))};
+    const merged = {...day, items: [...autoItems, ...day.items]};
+    recomputeAutoCounts(merged);
+    return merged;
+  }
+
   function getDayView(dateKey) {
     const today = getStudyDateKey();
     const stored = days.get(dateKey);
     if (stored) {
-      return {...cloneDay(stored), isToday: dateKey === today, hasRecord: true};
+      const copy = withMissingAutoPlan(cloneDay(stored), today);
+      return {...copy, isToday: dateKey === today, hasRecord: true};
     }
     if (dateKey === today) {
       return {...buildVirtualToday(today), isToday: true, hasRecord: false};
@@ -694,10 +708,11 @@
     const today = getStudyDateKey();
     const existing = days.get(today);
     if (existing) {
-      const copy = cloneDay(existing);
+      const copy = withMissingAutoPlan(cloneDay(existing), today);
       if (sessionSolved.date === today) {
         Object.assign(copy.solved, sessionSolved.map);
       }
+      recomputeAutoCounts(copy);
       return copy;
     }
     const base = buildVirtualToday(today);

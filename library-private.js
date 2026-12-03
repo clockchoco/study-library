@@ -31,9 +31,35 @@
 
   async function download(path) {
     if (!blobPath.test(path)) throw new Error('Unexpected encrypted file');
-    const response = await fetch(path, {credentials: 'omit', referrerPolicy: 'no-referrer'});
-    if (!response.ok) throw new Error('Download failed');
-    return new Uint8Array(await response.arrayBuffer());
+    let lastError;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const abort = new AbortController();
+      const timeout = setTimeout(() => abort.abort(), 20000);
+      try {
+        const response = await fetch(path, {
+          credentials: 'omit',
+          referrerPolicy: 'no-referrer',
+          cache: attempt ? 'no-cache' : 'default',
+          signal: abort.signal,
+        });
+        if (!response.ok) throw new Error('Download failed');
+        return new Uint8Array(await response.arrayBuffer());
+      } catch (error) {
+        lastError = error;
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+    throw lastError || new Error('Download failed');
+  }
+
+  async function decodeCatalog(buffer) {
+    const bytes = new Uint8Array(buffer);
+    if (bytes[0] === 0x1f && bytes[1] === 0x8b && typeof DecompressionStream === 'function') {
+      const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+      return JSON.parse(await new Response(stream).text());
+    }
+    return JSON.parse(new TextDecoder().decode(bytes));
   }
 
   async function decrypt(key, path, ciphertext) {
@@ -45,15 +71,21 @@
 
   function readManifest() {
     if (!manifestPromise) manifestPromise = (async () => {
-      const response = await fetch('library-bundle.json', {cache: 'no-cache', credentials: 'omit'});
-      if (!response.ok) throw new Error('Manifest unavailable');
-      const m = await response.json();
-      if (m.version !== 1 || typeof m.sync !== 'string' || !blobPath.test(m.sync) ||
-          !Array.isArray(m.catalogs) || m.catalogs.length !== (isPublic ? 0 : 2) ||
-          !m.catalogs.every(path => typeof path === 'string' && blobPath.test(path))) {
-        throw new Error('Invalid manifest');
+      const abort = new AbortController();
+      const timeout = setTimeout(() => abort.abort(), 15000);
+      try {
+        const response = await fetch('library-bundle.json', {cache: 'no-cache', credentials: 'omit', signal: abort.signal});
+        if (!response.ok) throw new Error('Manifest unavailable');
+        const m = await response.json();
+        if (m.version !== 1 || typeof m.sync !== 'string' || !blobPath.test(m.sync) ||
+            !Array.isArray(m.catalogs) || m.catalogs.length !== (isPublic ? 0 : 2) ||
+            !m.catalogs.every(path => typeof path === 'string' && blobPath.test(path))) {
+          throw new Error('Invalid manifest');
+        }
+        return m;
+      } finally {
+        clearTimeout(timeout);
       }
-      return m;
     })().catch(error => { manifestPromise = null; throw error; });
     return manifestPromise;
   }
@@ -107,7 +139,7 @@
     try {
       sets = await Promise.all(catalogs.map(async ({path, bytes}) => {
         const plaintext = await decrypt(key, path, bytes);
-        const data = JSON.parse(new TextDecoder().decode(plaintext));
+        const data = await decodeCatalog(plaintext);
         if (!Array.isArray(data)) throw new Error('Invalid catalog');
         return data;
       }));
