@@ -1008,7 +1008,7 @@ function answerArea(q) {
                                      '직접 채점한 결과'}</span>${q.source?.key ? officialLink(q.source.key, '공식 정답표') : ''}</div>` :
       '';
   return `<div class="answer-top"><h2>${choices ? '답안 선택' : '서술형 답안'}</h2>${
-      locked ? '<button class="text-btn" data-act="retry">다시 풀기</button>' : ''}</div>
+      r ? '<button class="text-btn" data-act="retry">다시 풀기</button>' : ''}</div>
   ${
       choices ?
           `<div class="choices">${
@@ -1378,7 +1378,12 @@ function action(name, el) {
       solve();
       break;
     case 'retry':
-      editing = true;
+      if (current && records.delete(current.id)) {
+        persist(entry + current.id, null);
+        goals?.unrecordSolve?.(current);
+        goals?.invalidateVirtual?.();
+      }
+      editing = false;
       solve();
       break;
     case 'written': {

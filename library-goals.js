@@ -1174,6 +1174,22 @@
     };
   }
 
+  function unrecordSolve(question) {
+    if (!question?.id) return false;
+    const today = getStudyDateKey();
+    if (sessionSolved.date === today) {
+      delete sessionSolved.map[question.id];
+    }
+    invalidateVirtualCache();
+    const existing = days.get(today);
+    if (!existing || !(question.id in existing.solved)) return false;
+    const day = cloneDay(existing);
+    delete day.solved[question.id];
+    recomputeAutoCounts(day);
+    saveDay(day);
+    return true;
+  }
+
   function isDayAchieved(dateKey) {
     const day = days.get(dateKey);
     if (!day) return false;
@@ -1367,6 +1383,7 @@
     setTodayCount,
     saveMemo,
     recordSolve,
+    unrecordSolve,
     getStreak,
     getMonthCalendar
   });
