@@ -6,7 +6,13 @@ const storedCode = registry + 'code';
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
-const validKey = k => k === 'last' || k === 'scope' || /^item\.[\w.-]{1,128}$/.test(k);
+const validKey = k =>
+  k === 'last' ||
+  k === 'scope' ||
+  k === 'goal.settings' ||
+  /^item\.[\w.-]{1,128}$/.test(k) ||
+  /^goal\.def\.[\w-]{1,64}$/.test(k) ||
+  /^goal\.day\.\d{4}-\d{2}-\d{2}$/.test(k);
 const supported = () => Boolean(window.crypto?.subtle && window.crypto?.getRandomValues);
 let hooks, active, pairing = false, state = 'local', timer, running, failures = 0, lastClock = 0;
 let intervalsInstalled = false;

@@ -20,8 +20,11 @@ const stateNames = {
   pending: '채점 대기'
 };
 const rangeFields = Object.keys(emptyScope());
+const goals = window.LibraryGoals;
 let study = emptyScope(), draft = emptyScope(), tab = 'PSAT';
 let expandedPath = [], pendingReset = null;
+let selectedGoalDate = '', calendarYear = 0, calendarMonth = 0, lastKnownStudyDate = '';
+let editingGoalId = null, memoTimer = null, rescheduleStudyDay = null;
 let current, pool = [], index = 0, listPage = 0, listStatus = '', listed = [];
 let editing = false, memoryOnly = false, toastTimer;
 let syncState = 'local';
@@ -82,7 +85,7 @@ function hydrate() {
 const koreaOffsetMs = 9 * 60 * 60 * 1000;
 const dayMs = 24 * 60 * 60 * 1000;
 function currentStudyDay() {
-  return new Date(Date.now() + koreaOffsetMs).toISOString().slice(0, 10);
+  return goals ? goals.getStudyDateKey() : new Date(Date.now() + koreaOffsetMs).toISOString().slice(0, 10);
 }
 function save(answer, {draft = false} = {}) {
   const day = draft ? records.get(current.id)?.lastSolvedDay : currentStudyDay();
@@ -97,7 +100,13 @@ function deviceSnapshot() {
     const value = read(prefix + key, null);
     if (value !== null) result[key] = value;
   }
+  if (goals) Object.assign(result, goals.snapshot());
   return result;
+}
+function isTextInputFocused() {
+  const active = document.activeElement;
+  if (!active) return false;
+  return active.id === 'written' || active.id === 'daily-memo' || active.hasAttribute('data-goal-input');
 }
 function scopeDepth(scope) {
   if (scope.subtopic || (scope.group === 'PSAT' && scope.topic.includes(' · '))) return 4;
@@ -141,10 +150,13 @@ function applyDeviceChanges(changes) {
       if (!byId.has(id)) continue;
       if (value === null) records.delete(id);
       else records.set(id, value);
+    } else if (goals?.isGoalShortKey(key)) {
+      goals.applyExternalKey(key, value);
     } else if (key !== 'scope' && key !== 'last') continue;
     persist(prefix + key, value, false);
   }
   if (booting) return;
+  if ('goal.settings' in changes) rescheduleStudyDay?.();
   if ('scope' in changes || 'last' in changes) restoreStudy();
   deferredView = true;
   if ('last' in changes) deferredCursor = 'last';
@@ -153,7 +165,7 @@ function applyDeviceChanges(changes) {
 }
 function refreshDeviceView() {
   if (!deferredView) return;
-  if (dialog.open || document.activeElement?.id === 'written') {
+  if (dialog.open || isTextInputFocused()) {
     refreshTodayCounts();
     return;
   }
@@ -239,7 +251,9 @@ function scopeCounts(s, scope) {
 }
 function refreshTodayCounts() {
   const date = main.querySelector('.date');
-  if (date) date.textContent = studyDateFormat.format(new Date());
+  if (date) {
+    date.textContent = goals ? goals.formatKoreanDate(currentStudyDay()) : studyDateFormat.format(new Date());
+  }
   for (const count of document.querySelectorAll('[data-today]')) {
     let items;
     switch (count.dataset.today) {
@@ -307,14 +321,367 @@ function rangeLibrary() {
     <button class="range-reset" data-reset="group" ${s.done ? '' : 'disabled'}>${esc(tab)} 초기화</button></div></div>
     <div class="range-list">${rangeRows(items, [tab])}</div>`;
 }
+function formatResetHour(hour) {
+  return hour === 0 ? '자정 (00:00)' : `새벽 ${hour}시 (${String(hour).padStart(2, '0')}:00)`;
+}
+function syncStudyDayState() {
+  if (!goals) return;
+  const today = goals.getStudyDateKey();
+  const parsed = goals.parseDateKey(today);
+  if (!lastKnownStudyDate) lastKnownStudyDate = today;
+  if (!selectedGoalDate || (selectedGoalDate === lastKnownStudyDate && lastKnownStudyDate !== today) || selectedGoalDate > today) {
+    selectedGoalDate = today;
+  }
+  if (!calendarYear || !calendarMonth || (lastKnownStudyDate !== today && selectedGoalDate === today)) {
+    calendarYear = parsed.year;
+    calendarMonth = parsed.month;
+  }
+  lastKnownStudyDate = today;
+}
+function flushPendingMemo() {
+  if (!goals) return;
+  clearTimeout(memoTimer);
+  memoTimer = null;
+  const textarea = document.querySelector('#daily-memo');
+  if (!textarea) return;
+  const dateKey = textarea.dataset.memoDate;
+  if (!dateKey) return;
+  goals.saveMemo(dateKey, textarea.value);
+  const statusEl = document.querySelector('#daily-memo-status');
+  if (statusEl) statusEl.textContent = textarea.value.trim() ? '저장됨' : '자동 저장';
+  const cell = main.querySelector(`.cal-cell[data-cal-date="${dateKey}"]`);
+  if (cell) cell.classList.toggle('has-memo', Boolean(textarea.value.trim()));
+}
+function goalLinkOptionValue(link) {
+  if (!link || link.kind === 'none') return 'none';
+  if (link.kind === 'all') return 'all';
+  return `${link.kind}:${link.value}`;
+}
+function parseGoalLinkValue(rawValue, rightOnly) {
+  if (!rawValue || rawValue === 'none') return {kind: 'none', value: '', rightOnly: false};
+  if (rawValue === 'all') return {kind: 'all', value: '', rightOnly: Boolean(rightOnly)};
+  const sep = rawValue.indexOf(':');
+  if (sep > 0) {
+    return {kind: rawValue.slice(0, sep), value: rawValue.slice(sep + 1), rightOnly: Boolean(rightOnly)};
+  }
+  return {kind: 'none', value: '', rightOnly: false};
+}
+function remainingSummaryText(todayView, todaySummary) {
+  if (!todaySummary.total) return '목표를 등록해 매일 체크해 보세요';
+  if (todaySummary.allDone) return '오늘의 목표를 모두 달성했어요!';
+  const pending = todayView.items.filter(it => !goals.evalItem(it).done);
+  const first = pending[0];
+  const e = goals.evalItem(first);
+  const left = first.type === 'count'
+    ? `${first.title} (${fmt(Math.max(1, e.target - e.current))}${first.unit ? first.unit + ' ' : ''}남음)`
+    : first.title;
+  return pending.length > 1 ? `${left} 외 ${pending.length - 1}건` : left;
+}
+function streakSummaryText(streak, todaySummary) {
+  const parts = [];
+  if (streak.best > 0) parts.push(`최고 ${fmt(streak.best)}일`);
+  if (streak.todayDone) parts.push('오늘 달성 완료');
+  else if (todaySummary.total > 0) parts.push(`오늘 완료 시 ${fmt(streak.current + 1)}일`);
+  else parts.push('매일 100% 달성 시 누적');
+  return parts.join(' · ');
+}
+function renderGoalItemRow(item, interactive) {
+  const e = goals.evalItem(item);
+  const linkText = goals.linkLabel(item.link);
+  const linkBadge = linkText ? `<span class="goal-link-tag">${esc(linkText)}</span>` : '';
+  if (item.type === 'check') {
+    const subParts = [];
+    if (e.hasLink) subParts.push(e.autoDone ? `자동 연동됨 (${fmt(e.autoCount)}건)` : '풀이 시 자동 완료 · 수동 체크 가능');
+    else subParts.push(e.done ? '완료됨' : '체크하여 완료');
+    return `<div class="goal-item ${e.done ? 'is-done' : ''}">
+      ${interactive
+        ? `<button class="goal-check" data-goal-toggle="${esc(item.id)}" aria-pressed="${e.done}" aria-label="${esc(item.title)} ${e.done ? '완료 해제' : '완료 표시'}">${e.done ? '✓' : ''}</button>`
+        : `<span class="goal-check readonly" aria-hidden="true">${e.done ? '✓' : ''}</span>`}
+      <div class="goal-info">
+        <div class="goal-info-top"><strong>${esc(item.title)}</strong>${linkBadge}</div>
+        <small>${esc(subParts.join(' · '))}</small>
+      </div>
+      <span class="goal-state ${e.done ? 'done' : ''}">${e.done ? '완료' : '미완료'}</span>
+    </div>`;
+  }
+  const detailParts = [];
+  if (e.hasLink) {
+    detailParts.push(`자동 ${fmt(e.autoCount)}`);
+    if (e.manualDelta !== 0) detailParts.push(`수동 ${e.manualDelta > 0 ? '+' : ''}${fmt(e.manualDelta)}`);
+  } else if (!interactive) {
+    detailParts.push(e.done ? '목표 달성' : `${fmt(Math.max(0, e.target - e.current))}${item.unit} 남음`);
+  }
+  const pct = Math.round(e.ratio * 100);
+  const unitLabel = item.unit ? ` ${item.unit}` : '';
+  return `<div class="goal-item ${e.done ? 'is-done' : ''}">
+    <span class="goal-count-mark ${e.done ? 'done' : ''}" aria-hidden="true">${e.done ? '✓' : '◎'}</span>
+    <div class="goal-info">
+      <div class="goal-info-top"><strong>${esc(item.title)}</strong>${linkBadge}</div>
+      <div class="goal-mini-bar"><div class="bar" aria-hidden="true"><i style="width:${pct}%"></i></div></div>
+      ${detailParts.length ? `<small>${esc(detailParts.join(' · '))}</small>` : ''}
+    </div>
+    ${interactive
+      ? `<div class="goal-stepper">
+          <button class="goal-step-btn" data-goal-step="${esc(item.id)}" data-delta="${-item.step}" aria-label="${esc(item.title)} ${item.step} 감소" ${e.current <= 0 ? 'disabled' : ''}>−</button>
+          <input class="goal-num-input" type="number" min="0" max="99999" inputmode="numeric" data-goal-input="${esc(item.id)}" value="${e.current}" aria-label="${esc(item.title)} 현재 달성량">
+          <span class="goal-target">/ ${fmt(e.target)}${esc(unitLabel)}</span>
+          <button class="goal-step-btn" data-goal-step="${esc(item.id)}" data-delta="${item.step}" aria-label="${esc(item.title)} ${item.step} 증가">+</button>
+        </div>`
+      : `<div class="goal-readonly-count"><strong>${fmt(e.current)}</strong><span>/ ${fmt(e.target)}${esc(unitLabel)}</span></div>`}
+  </div>`;
+}
+function dailyGoalsSection() {
+  if (!goals) return '';
+  syncStudyDayState();
+  const today = goals.getStudyDateKey();
+  const todayParsed = goals.parseDateKey(today);
+  const resetHour = goals.getResetHour();
+  const lateNight = goals.isLateNightExtension();
+  const todayView = goals.getDayView(today);
+  const todaySummary = goals.summarizeItems(todayView.items);
+  const streak = goals.getStreak();
+  const selectedView = selectedGoalDate === today ? todayView : goals.getDayView(selectedGoalDate);
+  const selectedSummary = goals.summarizeItems(selectedView.items);
+  const isTodaySelected = selectedGoalDate === today;
+  const cal = goals.getMonthCalendar(calendarYear, calendarMonth);
+  const canGoNext = calendarYear < todayParsed.year || (calendarYear === todayParsed.year && calendarMonth < todayParsed.month);
+  const calCells = cal.cells.map(cell => {
+    if (!cell) return '<span class="cal-empty" aria-hidden="true"></span>';
+    const isSel = cell.dateKey === selectedGoalDate;
+    const cls = [
+      'cal-cell',
+      `lvl-${cell.summary.level}`,
+      cell.isToday ? 'is-today' : '',
+      isSel ? 'is-selected' : '',
+      cell.hasMemo ? 'has-memo' : ''
+    ].filter(Boolean).join(' ');
+    const statusText = cell.isFuture ? '미래 날짜' :
+      cell.summary.total ? `${cell.summary.percent}% (${cell.summary.completed}/${cell.summary.total})` : '기록 없음';
+    return `<button class="${cls}" data-cal-date="${cell.dateKey}" aria-pressed="${isSel}" aria-label="${cal.month}월 ${cell.day}일 ${statusText}${cell.hasMemo ? ', 메모 있음' : ''}" ${cell.isFuture ? 'disabled' : ''}>
+      <span class="cal-day">${cell.day}</span>
+      <i class="cal-memo-dot" aria-hidden="true"></i>
+    </button>`;
+  }).join('');
+
+  let listHtml;
+  if (selectedView.items.length) {
+    listHtml = `<div class="goal-list">${selectedView.items.map(it => renderGoalItemRow(it, isTodaySelected)).join('')}</div>`;
+  } else if (isTodaySelected) {
+    listHtml = `<div class="goal-empty">
+      <p>아직 등록된 일일 목표가 없습니다.</p>
+      <small>문제 풀이 자동 연동 목표나 필기·복습 체크 목표를 추가해 매일 기록해 보세요.</small>
+      <div class="goal-empty-actions">
+        <button class="primary" data-act="goal-presets">추천 목표 3개로 시작</button>
+        <button class="soft" data-act="goal-settings">직접 추가하기</button>
+      </div>
+    </div>`;
+  } else {
+    listHtml = `<div class="goal-empty">
+      <p>이 날짜에 저장된 목표 기록이 없습니다.</p>
+      <small>아래 일일 메모는 날짜별로 자유롭게 남길 수 있습니다.</small>
+    </div>`;
+  }
+
+  const solvedCount = Object.keys(selectedView.solved || {}).length;
+  const boardNote = isTodaySelected
+    ? (solvedCount ? `오늘 사이트에서 ${fmt(solvedCount)}문항 풀이` : '문제 풀이 시 연동 목표에 자동 반영')
+    : (selectedView.items.length
+      ? `당시 목표 스냅샷 · ${selectedSummary.completed}/${selectedSummary.total} 완료 (${selectedSummary.percent}%)`
+      : '저장된 목표 스냅샷 없음');
+
+  return `<div class="section-title goals-section-head">
+      <div>
+        <h2 id="daily-goals-title">오늘의 공부 목표</h2>
+        <p class="goals-sub">${esc(goals.formatKoreanDate(today))} 학습일 · 매일 ${esc(formatResetHour(resetHour))} 초기화 (KST)${lateNight ? ' <span class="goals-late-badge">새벽 공부 · 전날 기록 인정 중</span>' : ''}</p>
+      </div>
+      <div class="goals-head-actions">
+        <button class="soft" data-act="goal-settings">목표 설정</button>
+      </div>
+    </div>
+    <div class="goal-summary">
+      <div class="goal-stat">
+        <div class="goal-stat-top"><span>오늘 진행률</span><i class="sage" aria-hidden="true">◎</i></div>
+        <strong>${todaySummary.percent}<small>%</small></strong>
+        <div class="bar" aria-hidden="true"><i style="width:${todaySummary.percent}%"></i></div>
+        <p class="goal-stat-note">${todaySummary.total ? `${fmt(todaySummary.completed)} / ${fmt(todaySummary.total)} 목표 완료` : '목표를 추가해 시작하세요'}</p>
+      </div>
+      <div class="goal-stat">
+        <div class="goal-stat-top"><span>남은 항목</span><i class="blue" aria-hidden="true">▤</i></div>
+        <strong>${fmt(todaySummary.remaining)}<small>개</small></strong>
+        <p class="goal-stat-note">${esc(remainingSummaryText(todayView, todaySummary))}</p>
+      </div>
+      <div class="goal-stat">
+        <div class="goal-stat-top"><span>연속 달성일</span><i class="wheat" aria-hidden="true">★</i></div>
+        <strong>${fmt(streak.current)}<small>일</small></strong>
+        <p class="goal-stat-note">${esc(streakSummaryText(streak, todaySummary))}</p>
+      </div>
+    </div>
+    <div class="goals-grid">
+      <div class="panel goals-board">
+        <div class="goals-board-head">
+          <div class="goals-board-title">
+            <h3>${isTodaySelected ? '오늘의 체크리스트' : `${esc(goals.formatKoreanDate(selectedGoalDate, false))} 기록`}</h3>
+            <span class="goals-badge ${isTodaySelected ? 'today' : 'past'}">${isTodaySelected ? '오늘' : '과거 스냅샷'}</span>
+          </div>
+          ${isTodaySelected ? '' : '<button class="text-btn" data-act="cal-today">오늘로 돌아가기</button>'}
+        </div>
+        <p class="goals-board-sub">${esc(boardNote)}</p>
+        ${listHtml}
+        <div class="goal-memo-box">
+          <div class="goal-memo-head">
+            <label for="daily-memo">${isTodaySelected ? '오늘의 학습 메모' : `${esc(goals.formatKoreanDate(selectedGoalDate, false))} 메모`}</label>
+            <span id="daily-memo-status" class="muted">${selectedView.memo.trim() ? '저장됨' : '자동 저장'}</span>
+          </div>
+          <textarea id="daily-memo" data-memo-date="${esc(selectedGoalDate)}" rows="2" placeholder="필기 요약, 헷갈린 개념, 내일 보완할 점을 간단히 남겨 보세요.">${esc(selectedView.memo)}</textarea>
+        </div>
+      </div>
+      <div class="panel goals-calendar" aria-label="월간 달성 캘린더">
+        <div class="cal-head">
+          <button class="soft cal-nav" data-act="cal-prev" aria-label="이전 달">←</button>
+          <div class="cal-title">
+            <strong>${cal.year}년 ${cal.month}월</strong>
+            <small>100% 달성 ${fmt(cal.achievedCount)}일 · 기록 ${fmt(cal.activeCount)}일</small>
+          </div>
+          <button class="soft cal-nav" data-act="cal-next" aria-label="다음 달" ${canGoNext ? '' : 'disabled'}>→</button>
+        </div>
+        <div class="cal-weekdays" aria-hidden="true">
+          <span>일</span><span>월</span><span>화</span><span>수</span><span>목</span><span>금</span><span>토</span>
+        </div>
+        <div class="cal-grid">${calCells}</div>
+        <div class="cal-legend">
+          <span>달성률</span>
+          <i class="lvl-0" title="기록 없음"></i>
+          <i class="lvl-1" title="1~49%"></i>
+          <i class="lvl-2" title="50~99%"></i>
+          <i class="lvl-3" title="100% 달성"></i>
+          <span class="cal-legend-memo"><b class="cal-memo-dot"></b> 메모</span>
+          <button class="text-btn cal-today-btn" data-act="cal-today">오늘</button>
+        </div>
+      </div>
+    </div>`;
+}
+function refreshGoalsSection() {
+  const section = main.querySelector('#daily-goals');
+  if (section) section.innerHTML = dailyGoalsSection();
+  const dateEl = main.querySelector('.title-row .date');
+  if (dateEl && goals) dateEl.textContent = goals.formatKoreanDate(currentStudyDay());
+}
+function goalSettingsModal() {
+  if (!goals) return;
+  const defs = goals.listDefs();
+  const resetHour = goals.getResetHour();
+  const editDef = editingGoalId ? goals.getDef(editingGoalId) : null;
+  if (editingGoalId && !editDef) editingGoalId = null;
+
+  const formType = editDef ? editDef.type : 'count';
+  const formLinkVal = editDef ? goalLinkOptionValue(editDef.link) : 'none';
+  const formRightOnly = Boolean(editDef?.link?.rightOnly);
+
+  const hourOptions = [0, 1, 2, 3, 4, 5, 6].map(h => {
+    const label = h === 0 ? '00:00 (자정 · 기본)' : h === 4 ? '04:00 (새벽 4시 · 새벽 공부 추천)' : `${String(h).padStart(2, '0')}:00 (새벽 ${h}시)`;
+    return `<option value="${h}" ${h === resetHour ? 'selected' : ''}>${label}</option>`;
+  }).join('');
+
+  const categoryOptions = order.map(cat =>
+    `<option value="category:${esc(cat)}" ${formLinkVal === 'category:' + cat ? 'selected' : ''}>${esc(cat)}</option>`).join('');
+
+  const defList = defs.length
+    ? `<div class="goal-def-list">${defs.map((def, i) => {
+        const meta = def.type === 'count' ? `${fmt(def.target)}${def.unit ? ' ' + def.unit : ''}${def.step > 1 ? ` (±${def.step})` : ''}` : '체크형';
+        const linkText = goals.linkLabel(def.link);
+        return `<div class="goal-def-row ${editingGoalId === def.id ? 'is-editing' : ''}">
+          <div class="goal-def-info">
+            <strong>${esc(def.title)}</strong>
+            <small>${esc(meta)}${linkText ? ' · ' + esc(linkText) : ' · 수동'}</small>
+          </div>
+          <div class="goal-def-actions">
+            <button class="soft icon-btn" type="button" data-goal-move="${esc(def.id)}" data-dir="-1" aria-label="${esc(def.title)} 위로 이동" ${i === 0 ? 'disabled' : ''}>▲</button>
+            <button class="soft icon-btn" type="button" data-goal-move="${esc(def.id)}" data-dir="1" aria-label="${esc(def.title)} 아래로 이동" ${i === defs.length - 1 ? 'disabled' : ''}>▼</button>
+            <button class="soft" type="button" data-goal-edit="${esc(def.id)}">수정</button>
+            <button class="range-reset" type="button" data-goal-delete="${esc(def.id)}">삭제</button>
+          </div>
+        </div>`;
+      }).join('')}</div>`
+    : '<p class="muted goal-def-empty">등록된 목표가 없습니다. 아래에서 새 목표를 추가해 보세요.</p>';
+
+  modal('공부 목표 설정', `
+    <div class="goal-reset-row">
+      <label for="goal-reset-hour">하루 초기화 시각 (한국 시간 KST)
+        <select id="goal-reset-hour">${hourOptions}</select>
+      </label>
+      <p class="key-note">설정한 시각 이전의 새벽 공부는 전날 기록으로 인정됩니다.</p>
+    </div>
+    <div class="goal-modal-block">
+      <h3>매일 반복 목표 (${fmt(defs.length)}개)</h3>
+      ${defList}
+      <p class="key-note">목표를 수정하거나 삭제해도 과거 날짜의 달성 기록 스냅샷은 그대로 보존됩니다.</p>
+    </div>
+    <form id="goal-form" class="goal-form">
+      <h3>${editDef ? '목표 수정' : '새 목표 추가'}</h3>
+      <label>목표 이름
+        <input id="goal-title" type="text" maxlength="60" required placeholder="예: PSAT 기출 풀기, 전공 필기 정리" value="${esc(editDef?.title || '')}">
+      </label>
+      <div class="goal-form-row">
+        <label>목표 유형
+          <select id="goal-type">
+            <option value="count" ${formType === 'count' ? 'selected' : ''}>수치 목표형 (문항·분·강 등)</option>
+            <option value="check" ${formType === 'check' ? 'selected' : ''}>단순 완료 체크형</option>
+          </select>
+        </label>
+        <label>문제 풀이 자동 연동
+          <select id="goal-link">
+            <option value="none" ${formLinkVal === 'none' ? 'selected' : ''}>수동 체크·입력만 사용</option>
+            <optgroup label="문제집 전체">
+              <option value="all" ${formLinkVal === 'all' ? 'selected' : ''}>전체 문제 풀이</option>
+              <option value="group:PSAT" ${formLinkVal === 'group:PSAT' ? 'selected' : ''}>PSAT 문제 풀이</option>
+              <option value="group:전공" ${formLinkVal === 'group:전공' ? 'selected' : ''}>전공 문제 풀이</option>
+            </optgroup>
+            <optgroup label="과목별 풀이">${categoryOptions}</optgroup>
+          </select>
+        </label>
+      </div>
+      <div class="goal-count-fields" ${formType === 'count' ? '' : 'hidden'}>
+        <label>목표 수치
+          <input id="goal-target" type="number" min="1" max="9999" value="${editDef?.type === 'count' ? editDef.target : 20}">
+        </label>
+        <label>단위
+          <input id="goal-unit" type="text" maxlength="12" placeholder="문항" value="${esc(editDef?.type === 'count' ? editDef.unit : '문항')}">
+        </label>
+        <label>증감 단위
+          <input id="goal-step" type="number" min="1" max="500" value="${editDef?.type === 'count' ? editDef.step : 1}">
+        </label>
+      </div>
+      <label class="goal-checkbox" id="goal-right-only-wrap" ${formLinkVal !== 'none' ? '' : 'hidden'}>
+        <input id="goal-right-only" type="checkbox" ${formRightOnly ? 'checked' : ''}>
+        <span>정답을 맞힌 문항만 자동 카운트</span>
+      </label>
+      <div class="modal-footer">
+        ${editDef ? '<button class="soft" type="button" data-act="goal-cancel-edit">수정 취소</button>' : '<button class="soft" type="button" data-act="close">닫기</button>'}
+        <button class="primary" type="submit">${editDef ? '변경 저장' : '목표 추가'}</button>
+      </div>
+    </form>`, 'goals');
+}
+function recordGoalSolve(q) {
+  if (!goals || !q) return;
+  const res = goals.recordSolve(q, state(q));
+  if (!res.changed) return;
+  if (res.allDoneNow && !res.wasAllDone) {
+    toast('오늘의 공부 목표를 모두 달성했습니다!');
+  } else if (res.newlyCompleted.length === 1) {
+    toast(`오늘 목표 ‘${res.newlyCompleted[0].title}’을 달성했습니다!`);
+  } else if (res.newlyCompleted.length > 1) {
+    toast(`오늘 목표 ${res.newlyCompleted.length}개를 달성했습니다!`);
+  }
+}
 function home() {
   const q = getLast(), visited = byId.has(read(prefix + 'last', null)), s = stats(questions);
-  const date = studyDateFormat.format(new Date());
+  const date = goals ? goals.formatKoreanDate(currentStudyDay()) : studyDateFormat.format(new Date());
   main.innerHTML = `<div class="title-row"><h1>학습 홈</h1><span class="date">${esc(date)}</span></div>
     <section class="hero"><div class="hero-text"><p class="eyeline"><i></i>${visited ? '최근 학습한 문제' : '첫 번째 문제'}</p>
       <h2>${esc(q.category)}<span> / </span>${esc(q.topic || q.exam)}</h2>
       <p class="hero-meta">${esc(q.exam)} · ${esc(q.number)}번</p>
       <button class="light-btn" data-act="resume">${visited ? '이어서 풀기' : '학습 시작하기'} <span>→</span></button></div>${sheetArt()}</section>
+    ${goals ? `<section id="daily-goals" aria-labelledby="daily-goals-title">${dailyGoalsSection()}</section>` : ''}
     <section id="home-progress" aria-labelledby="home-progress-title"><div class="section-title">
       <div class="progress-heading"><h2 id="home-progress-title">전체 학습 현황</h2>${todayCount(s, 'all')}</div>
       <button class="range-reset" data-reset="all" ${s.done ? '' : 'disabled'}>전체 기록 초기화</button></div>
@@ -750,11 +1117,66 @@ function action(name, el) {
         break;
       }
       save({text: v});
+      recordGoalSolve(current);
       solve();
       break;
     }
     case 'confirm-reset':
       confirmReset();
+      break;
+    case 'goal-settings':
+      flushPendingMemo();
+      editingGoalId = null;
+      goalSettingsModal();
+      break;
+    case 'goal-presets':
+      if (goals) {
+        const added = goals.addPresetGoals();
+        refreshGoalsSection();
+        toast(added ? `추천 목표 ${added}개를 추가했습니다.` : '이미 추천 목표가 등록되어 있습니다.');
+      }
+      break;
+    case 'goal-cancel-edit':
+      editingGoalId = null;
+      goalSettingsModal();
+      break;
+    case 'cal-prev':
+      if (goals) {
+        flushPendingMemo();
+        calendarMonth--;
+        if (calendarMonth < 1) {
+          calendarMonth = 12;
+          calendarYear--;
+        }
+        refreshGoalsSection();
+        main.querySelector('[data-act="cal-prev"]')?.focus({preventScroll: true});
+      }
+      break;
+    case 'cal-next':
+      if (goals) {
+        flushPendingMemo();
+        const todayParsed = goals.parseDateKey(goals.getStudyDateKey());
+        if (calendarYear < todayParsed.year || (calendarYear === todayParsed.year && calendarMonth < todayParsed.month)) {
+          calendarMonth++;
+          if (calendarMonth > 12) {
+            calendarMonth = 1;
+            calendarYear++;
+          }
+          refreshGoalsSection();
+          main.querySelector('[data-act="cal-next"]')?.focus({preventScroll: true});
+        }
+      }
+      break;
+    case 'cal-today':
+      if (goals) {
+        flushPendingMemo();
+        const today = goals.getStudyDateKey();
+        const todayParsed = goals.parseDateKey(today);
+        selectedGoalDate = today;
+        calendarYear = todayParsed.year;
+        calendarMonth = todayParsed.month;
+        refreshGoalsSection();
+      }
       break;
   }
 }
@@ -762,6 +1184,60 @@ document.addEventListener('click', e => {
   const el = e.target.closest('button');
   if (!el || el.disabled)
     return;
+  if (el.dataset.calDate && goals) {
+    flushPendingMemo();
+    selectedGoalDate = el.dataset.calDate;
+    refreshGoalsSection();
+    main.querySelector(`.cal-cell[data-cal-date="${selectedGoalDate}"]`)?.focus({preventScroll: true});
+    return;
+  }
+  if (el.dataset.goalToggle && goals) {
+    const id = el.dataset.goalToggle;
+    const beforeAll = goals.summarizeItems(goals.getDayView(goals.getStudyDateKey()).items).allDone;
+    const res = goals.toggleTodayCheck(id);
+    if (res) {
+      refreshGoalsSection();
+      main.querySelector(`[data-goal-toggle="${CSS.escape(id)}"]`)?.focus({preventScroll: true});
+      if (res.summary.allDone && !beforeAll) toast('오늘의 공부 목표를 모두 달성했습니다!');
+    }
+    return;
+  }
+  if (el.dataset.goalStep && goals) {
+    const id = el.dataset.goalStep;
+    const delta = Number(el.dataset.delta);
+    const beforeAll = goals.summarizeItems(goals.getDayView(goals.getStudyDateKey()).items).allDone;
+    const res = goals.adjustTodayCount(id, delta);
+    if (res) {
+      refreshGoalsSection();
+      const btn = main.querySelector(`[data-goal-step="${CSS.escape(id)}"][data-delta="${delta}"]`);
+      if (btn && !btn.disabled) btn.focus({preventScroll: true});
+      if (res.summary.allDone && !beforeAll) toast('오늘의 공부 목표를 모두 달성했습니다!');
+    }
+    return;
+  }
+  if (el.dataset.goalMove && goals) {
+    goals.moveGoalDef(el.dataset.goalMove, Number(el.dataset.dir));
+    goalSettingsModal();
+    refreshGoalsSection();
+    return;
+  }
+  if (el.dataset.goalEdit && goals) {
+    editingGoalId = el.dataset.goalEdit;
+    goalSettingsModal();
+    const titleInput = dialog.querySelector('#goal-title');
+    titleInput?.focus();
+    titleInput?.scrollIntoView({block: 'nearest'});
+    return;
+  }
+  if (el.dataset.goalDelete && goals) {
+    const id = el.dataset.goalDelete;
+    goals.deleteGoalDef(id);
+    if (editingGoalId === id) editingGoalId = null;
+    goalSettingsModal();
+    refreshGoalsSection();
+    toast('목표를 삭제했습니다. 과거 날짜의 기록은 그대로 유지됩니다.');
+    return;
+  }
   const rangeRow = el.closest('.range-row');
   const path = rangeRow ? JSON.parse(rangeRow.dataset.path) : [];
   if (el.dataset.reset) {
@@ -795,6 +1271,7 @@ document.addEventListener('click', e => {
   }
   if (el.dataset.choice) {
     save({pick: Number(el.dataset.choice)});
+    recordGoalSolve(current);
     editing = false;
     solve();
     return;
@@ -805,10 +1282,27 @@ document.addEventListener('click', e => {
     if (input)
       r.text = input.value;
     save(r);
+    recordGoalSolve(current);
     solve();
   }
 });
 document.addEventListener('input', e => {
+  if (e.target.id === 'daily-memo' && goals) {
+    const dateKey = e.target.dataset.memoDate;
+    const value = e.target.value;
+    const statusEl = document.querySelector('#daily-memo-status');
+    if (statusEl) statusEl.textContent = '저장 중…';
+    clearTimeout(memoTimer);
+    memoTimer = setTimeout(() => {
+      memoTimer = null;
+      goals.saveMemo(dateKey, value);
+      const sEl = document.querySelector('#daily-memo-status');
+      if (sEl) sEl.textContent = value.trim() ? '저장됨' : '자동 저장';
+      const cell = main.querySelector(`.cal-cell[data-cal-date="${dateKey}"]`);
+      if (cell) cell.classList.toggle('has-memo', Boolean(value.trim()));
+    }, 350);
+    return;
+  }
   if (e.target.id !== 'written' || !current)
     return;
   const text = e.target.value;
@@ -827,6 +1321,35 @@ document.addEventListener('input', e => {
 });
 document.addEventListener('change', e => {
   const el = e.target;
+  if (el.hasAttribute('data-goal-input') && goals) {
+    const id = el.dataset.goalInput;
+    const beforeAll = goals.summarizeItems(goals.getDayView(goals.getStudyDateKey()).items).allDone;
+    const res = goals.setTodayCount(id, el.value);
+    if (res) {
+      refreshGoalsSection();
+      if (res.summary.allDone && !beforeAll) toast('오늘의 공부 목표를 모두 달성했습니다!');
+    }
+    return;
+  }
+  if (el.id === 'goal-reset-hour' && goals) {
+    const hour = goals.setResetHour(el.value);
+    syncStudyDayState();
+    rescheduleStudyDay?.();
+    refreshTodayCounts();
+    refreshGoalsSection();
+    toast(`하루 초기화 시각을 ${formatResetHour(hour)} (KST)로 변경했습니다.`);
+    return;
+  }
+  if (el.id === 'goal-type') {
+    const countFields = dialog.querySelector('.goal-count-fields');
+    if (countFields) countFields.hidden = el.value !== 'count';
+    return;
+  }
+  if (el.id === 'goal-link') {
+    const rightWrap = dialog.querySelector('#goal-right-only-wrap');
+    if (rightWrap) rightWrap.hidden = el.value === 'none';
+    return;
+  }
   if (el.id === 'list-filter') {
     listStatus = el.value;
     listPage = 0;
@@ -838,6 +1361,45 @@ document.addEventListener('change', e => {
   if (dialog.open && dialog.dataset.kind === 'filter') {
     changeField(draft, el.dataset.field, el.value);
     selectModal();
+  }
+});
+document.addEventListener('submit', e => {
+  if (e.target.id !== 'goal-form' || !goals) return;
+  e.preventDefault();
+  const title = dialog.querySelector('#goal-title')?.value.trim();
+  if (!title) {
+    toast('목표 이름을 입력해 주세요.');
+    dialog.querySelector('#goal-title')?.focus();
+    return;
+  }
+  const type = dialog.querySelector('#goal-type')?.value === 'check' ? 'check' : 'count';
+  const target = Number(dialog.querySelector('#goal-target')?.value || 1);
+  const unit = dialog.querySelector('#goal-unit')?.value ?? '';
+  const step = Number(dialog.querySelector('#goal-step')?.value || 1);
+  const linkRaw = dialog.querySelector('#goal-link')?.value || 'none';
+  const rightOnly = Boolean(dialog.querySelector('#goal-right-only')?.checked);
+  const wasEdit = Boolean(editingGoalId);
+  try {
+    goals.saveGoalDef({
+      id: editingGoalId || undefined,
+      title,
+      type,
+      target,
+      unit,
+      step,
+      link: parseGoalLinkValue(linkRaw, rightOnly)
+    });
+    editingGoalId = null;
+    goalSettingsModal();
+    refreshGoalsSection();
+    toast(wasEdit ? '목표를 수정했습니다.' : '새 공부 목표를 추가했습니다.');
+  } catch (err) {
+    toast(err?.message || '목표를 저장하지 못했습니다.');
+  }
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && e.target.hasAttribute?.('data-goal-input')) {
+    e.target.blur();
   }
 });
 dialog.addEventListener('click', e => {
@@ -852,12 +1414,23 @@ dialog.addEventListener('cancel', e => {
 });
 dialog.addEventListener('close', () => {
   pendingReset = null;
+  editingGoalId = null;
   refreshDeviceView();
 });
 document.addEventListener('focusout', e => {
-  if (e.target.id === 'written' && deferredView) setTimeout(refreshDeviceView, 0);
+  if (e.target.id === 'daily-memo') flushPendingMemo();
+  if ((e.target.id === 'written' || e.target.id === 'daily-memo' || e.target.hasAttribute('data-goal-input')) && deferredView) {
+    setTimeout(refreshDeviceView, 0);
+  }
+});
+window.addEventListener('pagehide', () => {
+  if (memoTimer) {
+    flushPendingMemo();
+    if (syncReady) void window.LibrarySync?.flush?.();
+  }
 });
 window.addEventListener('hashchange', () => {
+  flushPendingMemo();
   if (dialog.open)
     dialog.close();
   editing = false;
@@ -871,12 +1444,21 @@ window.addEventListener('storage', e => {
       records.set(id, r);
     else
       records.delete(id);
-    if (!dialog.open && document.activeElement?.id !== 'written')
+    if (!dialog.open && !isTextInputFocused())
+      render(false);
+    else
+      refreshTodayCounts();
+  } else if (e.key?.startsWith(prefix) && goals?.isGoalShortKey(e.key.slice(prefix.length))) {
+    const shortKey = e.key.slice(prefix.length);
+    goals.applyExternalKey(shortKey, read(e.key, null));
+    if (shortKey === 'goal.settings') rescheduleStudyDay?.();
+    if (!dialog.open && !isTextInputFocused())
       render(false);
     else
       refreshTodayCounts();
   } else if (e.key === null) {
     records.clear();
+    goals?.clearMemory();
     render(false);
   }
 });
@@ -888,11 +1470,19 @@ function watchStudyDay() {
     if (day !== displayedDay) {
       displayedDay = day;
       refreshTodayCounts();
+      if (goals) {
+        syncStudyDayState();
+        if (!location.hash.startsWith('#solve') && !dialog.open && !isTextInputFocused()) {
+          refreshGoalsSection();
+        }
+      }
     }
-    const nextMidnight = Date.parse(day) + dayMs - koreaOffsetMs;
-    timer = setTimeout(schedule, Math.max(0, nextMidnight - Date.now()));
+    const resetHour = goals ? goals.getResetHour() : 0;
+    const nextBoundary = Date.parse(day) + dayMs - (koreaOffsetMs - resetHour * 3600000);
+    timer = setTimeout(schedule, Math.max(0, nextBoundary - Date.now()));
   }
-  // A background tab or suspended phone may wake after the scheduled midnight.
+  rescheduleStudyDay = schedule;
+  // A background tab or suspended phone may wake after the scheduled rollover.
   document.addEventListener('visibilitychange', () => { if (!document.hidden) schedule(); });
   window.addEventListener('pageshow', schedule);
   window.addEventListener('focus', schedule);
@@ -919,6 +1509,7 @@ async function boot() {
     };
     questions.sort((a, b) => position(a) - position(b));
     hydrate();
+    goals?.init({prefix, read, persist, byId, records, getState: state});
     const sync = window.LibrarySync;
     const profile = window.LibraryPrivate?.pairingCode() || incomingPair;
     if (sync) {
