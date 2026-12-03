@@ -11,36 +11,6 @@
   const DAY_KEY_RE = /^goal\.day\.(\d{4}-\d{2}-\d{2})$/;
   const DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
-  const PRESETS = Object.freeze([
-    {
-      id: 'preset-psat',
-      title: 'PSAT 기출 풀기',
-      type: 'count',
-      target: 20,
-      unit: '문항',
-      step: 1,
-      link: {kind: 'group', value: 'PSAT', rightOnly: false}
-    },
-    {
-      id: 'preset-major',
-      title: '전공 기출 풀기',
-      type: 'count',
-      target: 30,
-      unit: '문항',
-      step: 1,
-      link: {kind: 'group', value: '전공', rightOnly: false}
-    },
-    {
-      id: 'preset-notes',
-      title: '오답·개념 필기 정리',
-      type: 'check',
-      target: 1,
-      unit: '',
-      step: 1,
-      link: {kind: 'none', value: '', rightOnly: false}
-    }
-  ]);
-
   let deps = null;
   let settings = {resetHour: DEFAULT_RESET_HOUR};
   const defs = new Map();
@@ -119,19 +89,56 @@
   }
 
   function normalizeLink(raw) {
-    const kind = raw && ['none', 'all', 'group', 'category'].includes(raw.kind) ? raw.kind : 'none';
-    const value = kind === 'group' || kind === 'category' ? String(raw.value || '').trim().slice(0, 64) : '';
+    if (!raw || typeof raw !== 'object') {
+      return {kind: 'none', value: '', rightOnly: false};
+    }
+    if (raw.kind === 'scope') {
+      const group = String(raw.group || '').trim().slice(0, 40);
+      const category = String(raw.category || '').trim().slice(0, 80);
+      const topic = String(raw.topic || '').trim().slice(0, 80);
+      const subtopic = String(raw.subtopic || '').trim().slice(0, 80);
+      if (!group && !category && !topic && !subtopic) {
+        return {kind: 'none', value: '', rightOnly: false};
+      }
+      return {kind: 'scope', group, category, topic, subtopic, rightOnly: Boolean(raw.rightOnly)};
+    }
+    const kind = ['none', 'all', 'group', 'category'].includes(raw.kind) ? raw.kind : 'none';
+    const value = kind === 'group' || kind === 'category' ? String(raw.value || '').trim().slice(0, 80) : '';
     const validKind = (kind === 'group' || kind === 'category') && !value ? 'none' : kind;
     return {
       kind: validKind,
       value: validKind === 'group' || validKind === 'category' ? value : '',
-      rightOnly: validKind !== 'none' && Boolean(raw?.rightOnly)
+      rightOnly: validKind !== 'none' && Boolean(raw.rightOnly)
     };
+  }
+
+  function linkScope(link) {
+    const norm = normalizeLink(link);
+    if (norm.kind === 'scope') {
+      return {group: norm.group, category: norm.category, topic: norm.topic, subtopic: norm.subtopic};
+    }
+    if (norm.kind === 'group') return {group: norm.value, category: '', topic: '', subtopic: ''};
+    if (norm.kind === 'category') return {group: '', category: norm.value, topic: '', subtopic: ''};
+    if (norm.kind === 'all') return {group: '', category: '', topic: '', subtopic: ''};
+    return null;
+  }
+
+  function scopeParentPath(link) {
+    const norm = normalizeLink(link);
+    if (norm.kind === 'scope') {
+      const parts = [norm.group, norm.category, norm.topic].filter(Boolean);
+      return parts.join(' › ');
+    }
+    return '';
   }
 
   function linkLabel(link) {
     const norm = normalizeLink(link);
     if (norm.kind === 'none') return '';
+    if (norm.kind === 'scope') {
+      const path = [norm.category, norm.topic, norm.subtopic].filter(Boolean).join(' › ') || norm.group;
+      return norm.rightOnly ? `${path} (정답)` : path;
+    }
     let base = '전체 풀이';
     if (norm.kind === 'group') base = `${norm.value} 풀이`;
     else if (norm.kind === 'category') base = `${norm.value} 풀이`;
@@ -219,13 +226,47 @@
       a.order !== b.order ? a.order - b.order : a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
   }
 
-  function matchesLink(link, question, result) {
+  function matchesLinkScope(link, question) {
     if (!link || link.kind === 'none' || !question) return false;
-    if (link.rightOnly && result !== 'right') return false;
+    if (link.kind === 'scope') {
+      if (link.group && question.group !== link.group) return false;
+      if (link.category && question.category !== link.category) return false;
+      if (link.topic && question.topic !== link.topic) return false;
+      if (link.subtopic && question.subtopic !== link.subtopic) return false;
+      return true;
+    }
     if (link.kind === 'all') return true;
     if (link.kind === 'group') return question.group === link.value;
     if (link.kind === 'category') return question.category === link.value;
     return false;
+  }
+
+  function matchesLink(link, question, result) {
+    if (!matchesLinkScope(link, question)) return false;
+    if (link.rightOnly && result !== 'right') return false;
+    return true;
+  }
+
+  function findDefByScope(scope) {
+    if (!scope) return null;
+    for (const def of listDefs()) {
+      if (def.link?.kind !== 'scope') continue;
+      if (
+        (def.link.group || '') === (scope.group || '') &&
+        (def.link.category || '') === (scope.category || '') &&
+        (def.link.topic || '') === (scope.topic || '') &&
+        (def.link.subtopic || '') === (scope.subtopic || '')
+      ) return def;
+    }
+    return null;
+  }
+
+  function getMatchingTodayItems(question) {
+    if (!question) return [];
+    const todayView = getDayView(getStudyDateKey());
+    return todayView.items
+      .filter(it => matchesLinkScope(it.link, question))
+      .map(it => ({item: it, evaluated: evalItem(it)}));
   }
 
   function computeAutoCount(link, solvedMap) {
@@ -461,17 +502,6 @@
     });
     syncTodaySnapshotWithDefs();
     return true;
-  }
-
-  function addPresetGoals() {
-    const existingTitles = new Set(listDefs().map(d => d.title));
-    let added = 0;
-    for (const preset of PRESETS) {
-      if (existingTitles.has(preset.title)) continue;
-      saveGoalDef(preset);
-      added++;
-    }
-    return added;
   }
 
   function setResetHour(hour) {
@@ -738,13 +768,16 @@
     formatKoreanDate,
     parseDateKey,
     shiftDateKey,
+    linkScope,
+    scopeParentPath,
     linkLabel,
+    findDefByScope,
+    getMatchingTodayItems,
     listDefs,
     getDef: id => defs.get(id) || null,
     saveGoalDef,
     deleteGoalDef,
     moveGoalDef,
-    addPresetGoals,
     getDayView,
     evalItem,
     summarizeItems,

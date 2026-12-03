@@ -25,6 +25,8 @@ let study = emptyScope(), draft = emptyScope(), tab = 'PSAT';
 let expandedPath = [], pendingReset = null;
 let selectedGoalDate = '', calendarYear = 0, calendarMonth = 0, lastKnownStudyDate = '';
 let editingGoalId = null, memoTimer = null, rescheduleStudyDay = null;
+let goalFormMode = 'scope', goalReturnToManage = false;
+let goalDraft = {group: '', category: '', topic: '', subtopic: '', target: 10, rightOnly: false, title: '', type: 'check', unit: '회'};
 let current, pool = [], index = 0, listPage = 0, listStatus = '', listed = [];
 let editing = false, memoryOnly = false, toastTimer;
 let syncState = 'local';
@@ -303,10 +305,13 @@ function rangeRows(items, parentPath) {
     const mark = path.length === 2 && markIndex >= 0
       ? `<span class="subject-mark ${['sage','blue','clay','plum','wheat'][markIndex % 5]}" aria-hidden="true">${esc(glyphs[markIndex])}</span>` : '';
     const label = `${mark}<span class="range-title"><strong>${esc(name)}</strong><small>${counts.join(' · ')}</small></span>`;
+    const existingLeafGoal = goals && path.length === 4 ? goals.findDefByScope(scopeForPath(path)) : null;
+    const leafGoalBtn = goals && path.length === 4
+      ? `<button class="goal-leaf-btn ${existingLeafGoal ? 'is-set' : ''}" data-goal-leaf aria-label="${esc(name)} 일일 목표 ${existingLeafGoal ? '수정' : '추가'}">${existingLeafGoal ? `목표 ${fmt(existingLeafGoal.target)}` : '목표 +'}</button>` : '';
     return `<div class="range-row" data-path="${esc(JSON.stringify(path))}" data-depth="${path.length - 2}">
       ${children.length ? `<button class="range-label" data-expand-range aria-expanded="${open}" aria-label="${esc(name)} ${labels[childField]} ${open ? '접기' : '보기'}">${label}<span class="range-chevron" aria-hidden="true">${open ? '▾' : '▸'}</span></button>` : `<div class="range-label">${label}</div>`}
       <div class="range-progress">${scopeCounts(s, 'range')}${meter(s)}</div>
-      <div class="range-actions"><button class="soft" data-start-range aria-label="${esc(name)} 풀기">풀기</button>
+      <div class="range-actions"><button class="soft" data-start-range aria-label="${esc(name)} 풀기">풀기</button>${leafGoalBtn}
         <button class="range-reset" data-reset="range" aria-label="${esc(name)} 기록 초기화" ${s.done ? '' : 'disabled'}>초기화</button></div>
     </div>${open ? rangeRows(members, path) : ''}`;
   }).join('');
@@ -352,22 +357,78 @@ function flushPendingMemo() {
   const cell = main.querySelector(`.cal-cell[data-cal-date="${dateKey}"]`);
   if (cell) cell.classList.toggle('has-memo', Boolean(textarea.value.trim()));
 }
-function goalLinkOptionValue(link) {
-  if (!link || link.kind === 'none') return 'none';
-  if (link.kind === 'all') return 'all';
-  return `${link.kind}:${link.value}`;
+function normalizeGoalScopeDraft(raw) {
+  const next = {...raw};
+  const groups = rangeNames(questions, 'group');
+  if (!groups.includes(next.group)) next.group = groups.includes(tab) ? tab : (groups[0] || '');
+  const groupItems = filtered({group: next.group});
+  const categories = rangeNames(groupItems, 'category');
+  if (!categories.includes(next.category)) next.category = categories[0] || '';
+  const catItems = groupItems.filter(q => q.category === next.category);
+  const topics = rangeNames(catItems, 'topic');
+  if (!topics.includes(next.topic)) next.topic = topics[0] || '';
+  const topicItems = catItems.filter(q => q.topic === next.topic);
+  const subtopics = rangeNames(topicItems, 'subtopic');
+  if (!subtopics.includes(next.subtopic)) next.subtopic = subtopics[0] || '';
+  return next;
 }
-function parseGoalLinkValue(rawValue, rightOnly) {
-  if (!rawValue || rawValue === 'none') return {kind: 'none', value: '', rightOnly: false};
-  if (rawValue === 'all') return {kind: 'all', value: '', rightOnly: Boolean(rightOnly)};
-  const sep = rawValue.indexOf(':');
-  if (sep > 0) {
-    return {kind: rawValue.slice(0, sep), value: rawValue.slice(sep + 1), rightOnly: Boolean(rightOnly)};
+function openGoalAddModal(presetScope = null, editId = null, returnToManage = false) {
+  if (!goals) return;
+  editingGoalId = editId;
+  goalReturnToManage = returnToManage;
+  const editDef = editId ? goals.getDef(editId) : null;
+  if (editDef) {
+    const sc = goals.linkScope(editDef.link);
+    if (editDef.link?.kind === 'scope' && sc?.subtopic) {
+      goalFormMode = 'scope';
+      goalDraft = normalizeGoalScopeDraft({
+        ...goalDraft,
+        ...sc,
+        target: editDef.target || 10,
+        rightOnly: Boolean(editDef.link.rightOnly)
+      });
+    } else {
+      goalFormMode = 'manual';
+      goalDraft = {
+        ...normalizeGoalScopeDraft(goalDraft),
+        title: editDef.title,
+        type: editDef.type,
+        target: editDef.target || 10,
+        unit: editDef.unit || '회',
+        rightOnly: false
+      };
+    }
+  } else {
+    goalFormMode = 'scope';
+    const baseScope = presetScope || {group: tab, category: '', topic: '', subtopic: ''};
+    goalDraft = normalizeGoalScopeDraft({
+      group: baseScope.group || tab,
+      category: baseScope.category || '',
+      topic: baseScope.topic || '',
+      subtopic: baseScope.subtopic || '',
+      target: 10,
+      rightOnly: false,
+      title: '',
+      type: 'check',
+      unit: '회'
+    });
   }
-  return {kind: 'none', value: '', rightOnly: false};
+  goalAddModal();
+}
+function startGoalScope(item) {
+  if (!goals || !item) return;
+  const sc = goals.linkScope(item.link);
+  if (!sc) return;
+  const items = filtered(sc);
+  if (!items.length) {
+    toast('해당 분류의 문제를 찾지 못했습니다.');
+    return;
+  }
+  setStudy(sc);
+  go(items.find(q => state(q) === 'empty') || items[0]);
 }
 function remainingSummaryText(todayView, todaySummary) {
-  if (!todaySummary.total) return '목표를 등록해 매일 체크해 보세요';
+  if (!todaySummary.total) return '세부 주제를 골라 오늘 풀 문항을 정해 보세요';
   if (todaySummary.allDone) return '오늘의 목표를 모두 달성했어요!';
   const pending = todayView.items.filter(it => !goals.evalItem(it).done);
   const first = pending[0];
@@ -387,47 +448,60 @@ function streakSummaryText(streak, todaySummary) {
 }
 function renderGoalItemRow(item, interactive) {
   const e = goals.evalItem(item);
-  const linkText = goals.linkLabel(item.link);
-  const linkBadge = linkText ? `<span class="goal-link-tag">${esc(linkText)}</span>` : '';
+  const isScope = item.link?.kind === 'scope';
+  const parentPath = isScope ? goals.scopeParentPath(item.link) : '';
+  const rightOnlyBadge = item.link?.rightOnly ? '<span class="goal-link-tag">정답만</span>' : '';
+
   if (item.type === 'check') {
-    const subParts = [];
-    if (e.hasLink) subParts.push(e.autoDone ? `자동 연동됨 (${fmt(e.autoCount)}건)` : '풀이 시 자동 완료 · 수동 체크 가능');
-    else subParts.push(e.done ? '완료됨' : '체크하여 완료');
+    const subText = e.done ? '완료됨' : '체크하여 완료';
     return `<div class="goal-item ${e.done ? 'is-done' : ''}">
       ${interactive
         ? `<button class="goal-check" data-goal-toggle="${esc(item.id)}" aria-pressed="${e.done}" aria-label="${esc(item.title)} ${e.done ? '완료 해제' : '완료 표시'}">${e.done ? '✓' : ''}</button>`
         : `<span class="goal-check readonly" aria-hidden="true">${e.done ? '✓' : ''}</span>`}
       <div class="goal-info">
-        <div class="goal-info-top"><strong>${esc(item.title)}</strong>${linkBadge}</div>
-        <small>${esc(subParts.join(' · '))}</small>
+        ${parentPath ? `<span class="goal-crumb">${esc(parentPath)}</span>` : ''}
+        <div class="goal-info-top"><strong>${esc(item.title)}</strong>${rightOnlyBadge}</div>
+        <small>${esc(subText)}</small>
       </div>
       <span class="goal-state ${e.done ? 'done' : ''}">${e.done ? '완료' : '미완료'}</span>
     </div>`;
   }
+
   const detailParts = [];
   if (e.hasLink) {
-    detailParts.push(`자동 ${fmt(e.autoCount)}`);
-    if (e.manualDelta !== 0) detailParts.push(`수동 ${e.manualDelta > 0 ? '+' : ''}${fmt(e.manualDelta)}`);
+    if (e.autoCount > 0 || e.manualDelta !== 0) {
+      detailParts.push(`자동 ${fmt(e.autoCount)}`);
+      if (e.manualDelta !== 0) detailParts.push(`수동 ${e.manualDelta > 0 ? '+' : ''}${fmt(e.manualDelta)}`);
+    } else if (interactive) {
+      detailParts.push('문제 풀이 시 자동 반영');
+    }
   } else if (!interactive) {
     detailParts.push(e.done ? '목표 달성' : `${fmt(Math.max(0, e.target - e.current))}${item.unit} 남음`);
   }
   const pct = Math.round(e.ratio * 100);
-  const unitLabel = item.unit ? ` ${item.unit}` : '';
+  const unitLabel = item.unit ? item.unit : '';
+  const canSolve = Boolean(goals.linkScope(item.link));
+  const legacyTag = !isScope && e.hasLink ? `<span class="goal-link-tag">${esc(goals.linkLabel(item.link))}</span>` : '';
+
   return `<div class="goal-item ${e.done ? 'is-done' : ''}">
     <span class="goal-count-mark ${e.done ? 'done' : ''}" aria-hidden="true">${e.done ? '✓' : '◎'}</span>
     <div class="goal-info">
-      <div class="goal-info-top"><strong>${esc(item.title)}</strong>${linkBadge}</div>
+      ${parentPath ? `<span class="goal-crumb">${esc(parentPath)}</span>` : ''}
+      <div class="goal-info-top"><strong>${esc(item.title)}</strong>${legacyTag}${rightOnlyBadge}</div>
       <div class="goal-mini-bar"><div class="bar" aria-hidden="true"><i style="width:${pct}%"></i></div></div>
       ${detailParts.length ? `<small>${esc(detailParts.join(' · '))}</small>` : ''}
     </div>
-    ${interactive
-      ? `<div class="goal-stepper">
-          <button class="goal-step-btn" data-goal-step="${esc(item.id)}" data-delta="${-item.step}" aria-label="${esc(item.title)} ${item.step} 감소" ${e.current <= 0 ? 'disabled' : ''}>−</button>
-          <input class="goal-num-input" type="number" min="0" max="99999" inputmode="numeric" data-goal-input="${esc(item.id)}" value="${e.current}" aria-label="${esc(item.title)} 현재 달성량">
-          <span class="goal-target">/ ${fmt(e.target)}${esc(unitLabel)}</span>
-          <button class="goal-step-btn" data-goal-step="${esc(item.id)}" data-delta="${item.step}" aria-label="${esc(item.title)} ${item.step} 증가">+</button>
-        </div>`
-      : `<div class="goal-readonly-count"><strong>${fmt(e.current)}</strong><span>/ ${fmt(e.target)}${esc(unitLabel)}</span></div>`}
+    <div class="goal-item-controls">
+      ${interactive
+        ? `<div class="goal-stepper">
+            <button class="goal-step-btn" data-goal-step="${esc(item.id)}" data-delta="${-item.step}" aria-label="${esc(item.title)} 감소" ${e.current <= 0 ? 'disabled' : ''}>−</button>
+            <input class="goal-num-input" type="number" min="0" max="99999" inputmode="numeric" data-goal-input="${esc(item.id)}" value="${e.current}" aria-label="${esc(item.title)} 현재 달성량">
+            <span class="goal-target">/ ${fmt(e.target)}${esc(unitLabel)}</span>
+            <button class="goal-step-btn" data-goal-step="${esc(item.id)}" data-delta="${item.step}" aria-label="${esc(item.title)} 증가">+</button>
+          </div>`
+        : `<div class="goal-readonly-count"><strong>${fmt(e.current)}</strong><span>/ ${fmt(e.target)}${esc(unitLabel)}</span></div>`}
+      ${interactive && canSolve ? `<button class="soft goal-solve-btn" data-goal-start="${esc(item.id)}" aria-label="${esc(item.title)} 풀기">풀기</button>` : ''}
+    </div>
   </div>`;
 }
 function dailyGoalsSection() {
@@ -468,11 +542,10 @@ function dailyGoalsSection() {
     listHtml = `<div class="goal-list">${selectedView.items.map(it => renderGoalItemRow(it, isTodaySelected)).join('')}</div>`;
   } else if (isTodaySelected) {
     listHtml = `<div class="goal-empty">
-      <p>아직 등록된 일일 목표가 없습니다.</p>
-      <small>문제 풀이 자동 연동 목표나 필기·복습 체크 목표를 추가해 매일 기록해 보세요.</small>
+      <p>오늘 풀 세부 주제를 골라 목표를 정해 보세요</p>
+      <small>3단계 최하위 분류(과목 › 단원·유형 › 세부 주제)별로 풀 문항 수를 정하면, 문제를 풀 때 자동으로 달성량이 채워집니다.<br>아래 과목별 문제집에서 세부 주제를 펼쳐 ‘목표 +’로 바로 추가할 수도 있습니다.</small>
       <div class="goal-empty-actions">
-        <button class="primary" data-act="goal-presets">추천 목표 3개로 시작</button>
-        <button class="soft" data-act="goal-settings">직접 추가하기</button>
+        <button class="primary" data-act="goal-add">+ 학습 주제 고르기</button>
       </div>
     </div>`;
   } else {
@@ -484,7 +557,7 @@ function dailyGoalsSection() {
 
   const solvedCount = Object.keys(selectedView.solved || {}).length;
   const boardNote = isTodaySelected
-    ? (solvedCount ? `오늘 사이트에서 ${fmt(solvedCount)}문항 풀이` : '문제 풀이 시 연동 목표에 자동 반영')
+    ? (solvedCount ? `오늘 사이트에서 ${fmt(solvedCount)}문항 풀이 · 항목별 ‘풀기’로 바로 학습` : '항목의 ‘풀기’를 누르면 해당 세부 주제로 바로 이동합니다')
     : (selectedView.items.length
       ? `당시 목표 스냅샷 · ${selectedSummary.completed}/${selectedSummary.total} 완료 (${selectedSummary.percent}%)`
       : '저장된 목표 스냅샷 없음');
@@ -495,7 +568,8 @@ function dailyGoalsSection() {
         <p class="goals-sub">${esc(goals.formatKoreanDate(today))} 학습일 · 매일 ${esc(formatResetHour(resetHour))} 초기화 (KST)${lateNight ? ' <span class="goals-late-badge">새벽 공부 · 전날 기록 인정 중</span>' : ''}</p>
       </div>
       <div class="goals-head-actions">
-        <button class="soft" data-act="goal-settings">목표 설정</button>
+        <button class="primary" data-act="goal-add">+ 목표 추가</button>
+        <button class="soft" data-act="goal-manage">목표 관리</button>
       </div>
     </div>
     <div class="goal-summary">
@@ -503,7 +577,7 @@ function dailyGoalsSection() {
         <div class="goal-stat-top"><span>오늘 진행률</span><i class="sage" aria-hidden="true">◎</i></div>
         <strong>${todaySummary.percent}<small>%</small></strong>
         <div class="bar" aria-hidden="true"><i style="width:${todaySummary.percent}%"></i></div>
-        <p class="goal-stat-note">${todaySummary.total ? `${fmt(todaySummary.completed)} / ${fmt(todaySummary.total)} 목표 완료` : '목표를 추가해 시작하세요'}</p>
+        <p class="goal-stat-note">${todaySummary.total ? `${fmt(todaySummary.completed)} / ${fmt(todaySummary.total)} 목표 완료` : '세부 주제를 추가해 시작하세요'}</p>
       </div>
       <div class="goal-stat">
         <div class="goal-stat-top"><span>남은 항목</span><i class="blue" aria-hidden="true">▤</i></div>
@@ -520,7 +594,7 @@ function dailyGoalsSection() {
       <div class="panel goals-board">
         <div class="goals-board-head">
           <div class="goals-board-title">
-            <h3>${isTodaySelected ? '오늘의 체크리스트' : `${esc(goals.formatKoreanDate(selectedGoalDate, false))} 기록`}</h3>
+            <h3>${isTodaySelected ? '오늘의 학습 목표' : `${esc(goals.formatKoreanDate(selectedGoalDate, false))} 기록`}</h3>
             <span class="goals-badge ${isTodaySelected ? 'today' : 'past'}">${isTodaySelected ? '오늘' : '과거 스냅샷'}</span>
           </div>
           ${isTodaySelected ? '' : '<button class="text-btn" data-act="cal-today">오늘로 돌아가기</button>'}
@@ -563,36 +637,130 @@ function dailyGoalsSection() {
 function refreshGoalsSection() {
   const section = main.querySelector('#daily-goals');
   if (section) section.innerHTML = dailyGoalsSection();
+  const lib = main.querySelector('#range-library');
+  if (lib) lib.innerHTML = rangeLibrary();
   const dateEl = main.querySelector('.title-row .date');
   if (dateEl && goals) dateEl.textContent = goals.formatKoreanDate(currentStudyDay());
 }
-function goalSettingsModal() {
+function goalAddModal() {
   if (!goals) return;
+  const isEdit = Boolean(editingGoalId && goals.getDef(editingGoalId));
+  if (editingGoalId && !isEdit) editingGoalId = null;
+
+  let bodyForm;
+  if (goalFormMode === 'scope') {
+    goalDraft = normalizeGoalScopeDraft(goalDraft);
+    const groups = rangeNames(questions, 'group');
+    const labels = rangeLabels(goalDraft.group);
+    const groupItems = filtered({group: goalDraft.group});
+    const categories = rangeNames(groupItems, 'category');
+    const catItems = groupItems.filter(q => q.category === goalDraft.category);
+    const topics = rangeNames(catItems, 'topic');
+    const topicItems = catItems.filter(q => q.topic === goalDraft.topic);
+    const subtopics = rangeNames(topicItems, 'subtopic');
+    const leafItems = topicItems.filter(q => q.subtopic === goalDraft.subtopic);
+    const leafStats = stats(leafItems);
+    const existingForLeaf = goals.findDefByScope(goalDraft);
+    const duplicate = existingForLeaf && existingForLeaf.id !== editingGoalId;
+
+    const subtopicOptions = subtopics.map(name => {
+      const s = stats(topicItems.filter(q => q.subtopic === name));
+      return `<option value="${esc(name)}" ${name === goalDraft.subtopic ? 'selected' : ''}>${esc(name)} (미풀이 ${fmt(s.empty)} / ${fmt(s.total)})</option>`;
+    }).join('');
+
+    const chips = [5, 10, 15, 20, 30].map(n =>
+      `<button type="button" class="goal-chip ${Number(goalDraft.target) === n ? 'active' : ''}" data-goal-chip="${n}">${n}문항</button>`).join('');
+
+    bodyForm = `
+      <div class="goal-scope-grid">
+        <label>문제집
+          <select data-goal-scope="group">${groups.map(v => `<option value="${esc(v)}" ${v === goalDraft.group ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select>
+        </label>
+        <label>1단계 · ${esc(labels.category)}
+          <select data-goal-scope="category">${categories.map(v => `<option value="${esc(v)}" ${v === goalDraft.category ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select>
+        </label>
+        <label>2단계 · ${esc(labels.topic)}
+          <select data-goal-scope="topic">${topics.map(v => `<option value="${esc(v)}" ${v === goalDraft.topic ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select>
+        </label>
+        <label>3단계 · ${esc(labels.subtopic)} (최하위)
+          <select data-goal-scope="subtopic">${subtopicOptions}</select>
+        </label>
+      </div>
+      <div class="goal-leaf-summary">
+        <div>
+          <span class="goal-crumb">${esc([goalDraft.group, goalDraft.category, goalDraft.topic].filter(Boolean).join(' › '))}</span>
+          <strong>${esc(goalDraft.subtopic)}</strong>
+        </div>
+        <span class="goal-leaf-counts">미풀이 <b>${fmt(leafStats.empty)}</b> / 전체 ${fmt(leafStats.total)}문항</span>
+      </div>
+      ${duplicate ? `<p class="goal-dup-note">이미 등록된 세부 주제입니다 (현재 ${fmt(existingForLeaf.target)}문항). 저장하면 목표 문항 수가 업데이트됩니다.</p>` : ''}
+      <div class="goal-target-picker">
+        <span class="goal-picker-label">하루 목표 문항 수</span>
+        <div class="goal-chip-row">${chips}</div>
+        <div class="goal-target-input-row">
+          <input id="goal-target" type="number" min="1" max="9999" required value="${esc(goalDraft.target)}" aria-label="목표 문항 수">
+          <span>문항 풀기</span>
+        </div>
+      </div>
+      <label class="goal-checkbox">
+        <input id="goal-right-only" type="checkbox" ${goalDraft.rightOnly ? 'checked' : ''}>
+        <span>정답을 맞힌 문항만 자동 카운트</span>
+      </label>`;
+  } else {
+    bodyForm = `
+      <label>목표 이름
+        <input id="goal-title" type="text" maxlength="60" required placeholder="예: 전공 오답노트 정리, 개념 필기 복습" value="${esc(goalDraft.title)}">
+      </label>
+      <label>목표 유형
+        <select id="goal-type">
+          <option value="check" ${goalDraft.type === 'check' ? 'selected' : ''}>단순 완료 체크형</option>
+          <option value="count" ${goalDraft.type === 'count' ? 'selected' : ''}>직접 수치 입력형 (분·회·페이지 등)</option>
+        </select>
+      </label>
+      <div class="goal-count-fields goal-count-two" ${goalDraft.type === 'count' ? '' : 'hidden'}>
+        <label>목표 수치
+          <input id="goal-target" type="number" min="1" max="9999" value="${esc(goalDraft.target || 10)}">
+        </label>
+        <label>단위
+          <input id="goal-unit" type="text" maxlength="12" placeholder="분, 페이지, 회" value="${esc(goalDraft.unit || '회')}">
+        </label>
+      </div>`;
+  }
+
+  modal(isEdit ? '공부 목표 수정' : '공부 목표 추가', `
+    <div class="goal-mode-tabs" role="tablist" aria-label="목표 종류 선택">
+      <button type="button" class="goal-mode-tab" data-goal-mode="scope" aria-pressed="${goalFormMode === 'scope'}">세부 주제 풀이 (3단계)</button>
+      <button type="button" class="goal-mode-tab" data-goal-mode="manual" aria-pressed="${goalFormMode === 'manual'}">직접 필기·체크</button>
+    </div>
+    <form id="goal-form" class="goal-form">
+      ${bodyForm}
+      <div class="modal-footer">
+        <button class="soft" type="button" data-act="${goalReturnToManage ? 'goal-manage' : 'close'}">${goalReturnToManage ? '목표 관리로' : '취소'}</button>
+        <button class="primary" type="submit">${isEdit ? '변경 저장' : '목표 추가'}</button>
+      </div>
+    </form>`, 'goals');
+}
+function goalManageModal() {
+  if (!goals) return;
+  editingGoalId = null;
+  goalReturnToManage = false;
   const defs = goals.listDefs();
   const resetHour = goals.getResetHour();
-  const editDef = editingGoalId ? goals.getDef(editingGoalId) : null;
-  if (editingGoalId && !editDef) editingGoalId = null;
-
-  const formType = editDef ? editDef.type : 'count';
-  const formLinkVal = editDef ? goalLinkOptionValue(editDef.link) : 'none';
-  const formRightOnly = Boolean(editDef?.link?.rightOnly);
-
   const hourOptions = [0, 1, 2, 3, 4, 5, 6].map(h => {
     const label = h === 0 ? '00:00 (자정 · 기본)' : h === 4 ? '04:00 (새벽 4시 · 새벽 공부 추천)' : `${String(h).padStart(2, '0')}:00 (새벽 ${h}시)`;
     return `<option value="${h}" ${h === resetHour ? 'selected' : ''}>${label}</option>`;
   }).join('');
 
-  const categoryOptions = order.map(cat =>
-    `<option value="category:${esc(cat)}" ${formLinkVal === 'category:' + cat ? 'selected' : ''}>${esc(cat)}</option>`).join('');
-
   const defList = defs.length
     ? `<div class="goal-def-list">${defs.map((def, i) => {
-        const meta = def.type === 'count' ? `${fmt(def.target)}${def.unit ? ' ' + def.unit : ''}${def.step > 1 ? ` (±${def.step})` : ''}` : '체크형';
-        const linkText = goals.linkLabel(def.link);
-        return `<div class="goal-def-row ${editingGoalId === def.id ? 'is-editing' : ''}">
+        const parent = def.link?.kind === 'scope' ? goals.scopeParentPath(def.link) : '';
+        const meta = def.type === 'count' ? `${fmt(def.target)}${def.unit || ''}` : '체크형';
+        const suffix = def.link?.rightOnly ? ' · 정답만' : def.link?.kind === 'none' ? ' · 직접 체크' : '';
+        return `<div class="goal-def-row">
           <div class="goal-def-info">
+            ${parent ? `<span class="goal-crumb">${esc(parent)}</span>` : ''}
             <strong>${esc(def.title)}</strong>
-            <small>${esc(meta)}${linkText ? ' · ' + esc(linkText) : ' · 수동'}</small>
+            <small>${esc(meta + suffix)}</small>
           </div>
           <div class="goal-def-actions">
             <button class="soft icon-btn" type="button" data-goal-move="${esc(def.id)}" data-dir="-1" aria-label="${esc(def.title)} 위로 이동" ${i === 0 ? 'disabled' : ''}>▲</button>
@@ -602,9 +770,9 @@ function goalSettingsModal() {
           </div>
         </div>`;
       }).join('')}</div>`
-    : '<p class="muted goal-def-empty">등록된 목표가 없습니다. 아래에서 새 목표를 추가해 보세요.</p>';
+    : '<p class="muted goal-def-empty">등록된 목표가 없습니다.</p>';
 
-  modal('공부 목표 설정', `
+  modal('공부 목표 관리', `
     <div class="goal-reset-row">
       <label for="goal-reset-hour">하루 초기화 시각 (한국 시간 KST)
         <select id="goal-reset-hour">${hourOptions}</select>
@@ -616,50 +784,26 @@ function goalSettingsModal() {
       ${defList}
       <p class="key-note">목표를 수정하거나 삭제해도 과거 날짜의 달성 기록 스냅샷은 그대로 보존됩니다.</p>
     </div>
-    <form id="goal-form" class="goal-form">
-      <h3>${editDef ? '목표 수정' : '새 목표 추가'}</h3>
-      <label>목표 이름
-        <input id="goal-title" type="text" maxlength="60" required placeholder="예: PSAT 기출 풀기, 전공 필기 정리" value="${esc(editDef?.title || '')}">
-      </label>
-      <div class="goal-form-row">
-        <label>목표 유형
-          <select id="goal-type">
-            <option value="count" ${formType === 'count' ? 'selected' : ''}>수치 목표형 (문항·분·강 등)</option>
-            <option value="check" ${formType === 'check' ? 'selected' : ''}>단순 완료 체크형</option>
-          </select>
-        </label>
-        <label>문제 풀이 자동 연동
-          <select id="goal-link">
-            <option value="none" ${formLinkVal === 'none' ? 'selected' : ''}>수동 체크·입력만 사용</option>
-            <optgroup label="문제집 전체">
-              <option value="all" ${formLinkVal === 'all' ? 'selected' : ''}>전체 문제 풀이</option>
-              <option value="group:PSAT" ${formLinkVal === 'group:PSAT' ? 'selected' : ''}>PSAT 문제 풀이</option>
-              <option value="group:전공" ${formLinkVal === 'group:전공' ? 'selected' : ''}>전공 문제 풀이</option>
-            </optgroup>
-            <optgroup label="과목별 풀이">${categoryOptions}</optgroup>
-          </select>
-        </label>
+    <div class="modal-footer">
+      <button class="soft" type="button" data-act="close">닫기</button>
+      <button class="primary" type="button" data-act="goal-add-from-manage">+ 새 목표 추가</button>
+    </div>`, 'goals');
+}
+function asideGoalsHtml(q) {
+  if (!goals || !q) return '';
+  const matches = goals.getMatchingTodayItems(q);
+  if (!matches.length) return '';
+  return `<div class="aside-goals">${matches.map(({item, evaluated}) => {
+    const pct = Math.round(evaluated.ratio * 100);
+    return `<div class="aside-goal ${evaluated.done ? 'is-done' : ''}">
+      <div class="aside-goal-head">
+        <span>오늘 목표</span>
+        <b>${evaluated.done ? '달성 ✓' : `${fmt(evaluated.current)} / ${fmt(evaluated.target)}${esc(item.unit || '')}`}</b>
       </div>
-      <div class="goal-count-fields" ${formType === 'count' ? '' : 'hidden'}>
-        <label>목표 수치
-          <input id="goal-target" type="number" min="1" max="9999" value="${editDef?.type === 'count' ? editDef.target : 20}">
-        </label>
-        <label>단위
-          <input id="goal-unit" type="text" maxlength="12" placeholder="문항" value="${esc(editDef?.type === 'count' ? editDef.unit : '문항')}">
-        </label>
-        <label>증감 단위
-          <input id="goal-step" type="number" min="1" max="500" value="${editDef?.type === 'count' ? editDef.step : 1}">
-        </label>
-      </div>
-      <label class="goal-checkbox" id="goal-right-only-wrap" ${formLinkVal !== 'none' ? '' : 'hidden'}>
-        <input id="goal-right-only" type="checkbox" ${formRightOnly ? 'checked' : ''}>
-        <span>정답을 맞힌 문항만 자동 카운트</span>
-      </label>
-      <div class="modal-footer">
-        ${editDef ? '<button class="soft" type="button" data-act="goal-cancel-edit">수정 취소</button>' : '<button class="soft" type="button" data-act="close">닫기</button>'}
-        <button class="primary" type="submit">${editDef ? '변경 저장' : '목표 추가'}</button>
-      </div>
-    </form>`, 'goals');
+      <strong>${esc(item.title)}</strong>
+      <div class="bar" aria-hidden="true"><i style="width:${pct}%"></i></div>
+    </div>`;
+  }).join('')}</div>`;
 }
 function recordGoalSolve(q) {
   if (!goals || !q) return;
@@ -801,7 +945,7 @@ function solve(remember = true) {
               'disabled' :
               ''}>←</button><button class="soft" data-act="list">문제 목록</button><button class="soft" data-act="next" aria-label="다음 문제" ${
           index + 1 >= pool.length ? 'disabled' : ''}>→</button></div>
-          <button class="range-reset reader-range-reset" data-reset="study" ${s.done ? '' : 'disabled'}>현재 범위 초기화</button></aside>
+          <button class="range-reset reader-range-reset" data-reset="study" ${s.done ? '' : 'disabled'}>현재 범위 초기화</button>${asideGoalsHtml(q)}</aside>
   <div class="reader-column"><article class="question"><div class="question-head"><div class="crumb">${esc([
         q.group, q.category, q.topic, q.subtopic
       ].filter(Boolean).join(' › '))}</div><div class="question-title"><h2>${esc(q.exam)} <span>${
@@ -1124,21 +1268,16 @@ function action(name, el) {
     case 'confirm-reset':
       confirmReset();
       break;
-    case 'goal-settings':
+    case 'goal-add':
       flushPendingMemo();
-      editingGoalId = null;
-      goalSettingsModal();
+      openGoalAddModal(null, null, false);
       break;
-    case 'goal-presets':
-      if (goals) {
-        const added = goals.addPresetGoals();
-        refreshGoalsSection();
-        toast(added ? `추천 목표 ${added}개를 추가했습니다.` : '이미 추천 목표가 등록되어 있습니다.');
-      }
+    case 'goal-add-from-manage':
+      openGoalAddModal(null, null, true);
       break;
-    case 'goal-cancel-edit':
-      editingGoalId = null;
-      goalSettingsModal();
+    case 'goal-manage':
+      flushPendingMemo();
+      goalManageModal();
       break;
     case 'cal-prev':
       if (goals) {
@@ -1215,31 +1354,59 @@ document.addEventListener('click', e => {
     }
     return;
   }
+  if (el.dataset.goalStart && goals) {
+    flushPendingMemo();
+    const todayView = goals.getDayView(goals.getStudyDateKey());
+    const item = todayView.items.find(it => it.id === el.dataset.goalStart);
+    if (item) startGoalScope(item);
+    return;
+  }
+  if (el.dataset.goalMode && goals) {
+    if (el.dataset.goalMode !== goalFormMode) {
+      goalFormMode = el.dataset.goalMode;
+      goalAddModal();
+    }
+    return;
+  }
+  if (el.dataset.goalChip && goals) {
+    const val = Number(el.dataset.goalChip);
+    if (Number.isFinite(val) && val >= 1) {
+      goalDraft.target = val;
+      const input = dialog.querySelector('#goal-target');
+      if (input) input.value = String(val);
+      dialog.querySelectorAll('[data-goal-chip]').forEach(btn =>
+        btn.classList.toggle('active', Number(btn.dataset.goalChip) === val));
+    }
+    return;
+  }
   if (el.dataset.goalMove && goals) {
     goals.moveGoalDef(el.dataset.goalMove, Number(el.dataset.dir));
-    goalSettingsModal();
+    goalManageModal();
     refreshGoalsSection();
     return;
   }
   if (el.dataset.goalEdit && goals) {
-    editingGoalId = el.dataset.goalEdit;
-    goalSettingsModal();
-    const titleInput = dialog.querySelector('#goal-title');
-    titleInput?.focus();
-    titleInput?.scrollIntoView({block: 'nearest'});
+    openGoalAddModal(null, el.dataset.goalEdit, true);
     return;
   }
   if (el.dataset.goalDelete && goals) {
     const id = el.dataset.goalDelete;
     goals.deleteGoalDef(id);
     if (editingGoalId === id) editingGoalId = null;
-    goalSettingsModal();
+    goalManageModal();
     refreshGoalsSection();
     toast('목표를 삭제했습니다. 과거 날짜의 기록은 그대로 유지됩니다.');
     return;
   }
   const rangeRow = el.closest('.range-row');
   const path = rangeRow ? JSON.parse(rangeRow.dataset.path) : [];
+  if (el.hasAttribute('data-goal-leaf') && goals) {
+    flushPendingMemo();
+    const sc = scopeForPath(path);
+    const existing = goals.findDefByScope(sc);
+    openGoalAddModal(sc, existing?.id || null, false);
+    return;
+  }
   if (el.dataset.reset) {
     askReset(el.dataset.reset, path);
     return;
@@ -1287,6 +1454,13 @@ document.addEventListener('click', e => {
   }
 });
 document.addEventListener('input', e => {
+  if (e.target.id === 'goal-target' && dialog.open && dialog.dataset.kind === 'goals') {
+    const val = Number(e.target.value);
+    if (Number.isFinite(val) && val >= 1) goalDraft.target = val;
+    dialog.querySelectorAll('[data-goal-chip]').forEach(btn =>
+      btn.classList.toggle('active', Number(btn.dataset.goalChip) === val));
+    return;
+  }
   if (e.target.id === 'daily-memo' && goals) {
     const dateKey = e.target.dataset.memoDate;
     const value = e.target.value;
@@ -1340,14 +1514,28 @@ document.addEventListener('change', e => {
     toast(`하루 초기화 시각을 ${formatResetHour(hour)} (KST)로 변경했습니다.`);
     return;
   }
+  if (el.dataset.goalScope && goals) {
+    const field = el.dataset.goalScope;
+    const targetInput = dialog.querySelector('#goal-target');
+    if (targetInput && Number(targetInput.value) >= 1) goalDraft.target = Number(targetInput.value);
+    const rightInput = dialog.querySelector('#goal-right-only');
+    if (rightInput) goalDraft.rightOnly = rightInput.checked;
+    goalDraft[field] = el.value;
+    const idx = rangeFields.indexOf(field);
+    for (const deeper of rangeFields.slice(idx + 1)) goalDraft[deeper] = '';
+    goalDraft = normalizeGoalScopeDraft(goalDraft);
+    goalAddModal();
+    dialog.querySelector(`[data-goal-scope="${field}"]`)?.focus({preventScroll: true});
+    return;
+  }
   if (el.id === 'goal-type') {
+    goalDraft.type = el.value === 'count' ? 'count' : 'check';
     const countFields = dialog.querySelector('.goal-count-fields');
     if (countFields) countFields.hidden = el.value !== 'count';
     return;
   }
-  if (el.id === 'goal-link') {
-    const rightWrap = dialog.querySelector('#goal-right-only-wrap');
-    if (rightWrap) rightWrap.hidden = el.value === 'none';
+  if (el.id === 'goal-right-only') {
+    goalDraft.rightOnly = el.checked;
     return;
   }
   if (el.id === 'list-filter') {
@@ -1366,33 +1554,60 @@ document.addEventListener('change', e => {
 document.addEventListener('submit', e => {
   if (e.target.id !== 'goal-form' || !goals) return;
   e.preventDefault();
-  const title = dialog.querySelector('#goal-title')?.value.trim();
-  if (!title) {
-    toast('목표 이름을 입력해 주세요.');
-    dialog.querySelector('#goal-title')?.focus();
-    return;
-  }
-  const type = dialog.querySelector('#goal-type')?.value === 'check' ? 'check' : 'count';
-  const target = Number(dialog.querySelector('#goal-target')?.value || 1);
-  const unit = dialog.querySelector('#goal-unit')?.value ?? '';
-  const step = Number(dialog.querySelector('#goal-step')?.value || 1);
-  const linkRaw = dialog.querySelector('#goal-link')?.value || 'none';
-  const rightOnly = Boolean(dialog.querySelector('#goal-right-only')?.checked);
   const wasEdit = Boolean(editingGoalId);
   try {
-    goals.saveGoalDef({
-      id: editingGoalId || undefined,
-      title,
-      type,
-      target,
-      unit,
-      step,
-      link: parseGoalLinkValue(linkRaw, rightOnly)
-    });
+    if (goalFormMode === 'scope') {
+      goalDraft = normalizeGoalScopeDraft(goalDraft);
+      if (!goalDraft.subtopic) {
+        toast('학습할 세부 주제를 선택해 주세요.');
+        return;
+      }
+      const target = Math.max(1, Math.round(Number(dialog.querySelector('#goal-target')?.value || 10)));
+      const rightOnly = Boolean(dialog.querySelector('#goal-right-only')?.checked);
+      const existing = goals.findDefByScope(goalDraft);
+      const saveId = editingGoalId || existing?.id || undefined;
+      goals.saveGoalDef({
+        id: saveId,
+        title: goalDraft.subtopic,
+        type: 'count',
+        target,
+        unit: '문항',
+        step: 1,
+        link: {
+          kind: 'scope',
+          group: goalDraft.group,
+          category: goalDraft.category,
+          topic: goalDraft.topic,
+          subtopic: goalDraft.subtopic,
+          rightOnly
+        }
+      });
+      toast(wasEdit || existing ? `‘${goalDraft.subtopic}’ 목표를 ${fmt(target)}문항으로 저장했습니다.` : `‘${goalDraft.subtopic}’ ${fmt(target)}문항 목표를 추가했습니다.`);
+    } else {
+      const title = dialog.querySelector('#goal-title')?.value.trim();
+      if (!title) {
+        toast('목표 이름을 입력해 주세요.');
+        dialog.querySelector('#goal-title')?.focus();
+        return;
+      }
+      const type = dialog.querySelector('#goal-type')?.value === 'count' ? 'count' : 'check';
+      const target = type === 'count' ? Math.max(1, Math.round(Number(dialog.querySelector('#goal-target')?.value || 10))) : 1;
+      const unit = type === 'count' ? (dialog.querySelector('#goal-unit')?.value ?? '') : '';
+      goals.saveGoalDef({
+        id: editingGoalId || undefined,
+        title,
+        type,
+        target,
+        unit,
+        step: 1,
+        link: {kind: 'none'}
+      });
+      toast(wasEdit ? '목표를 수정했습니다.' : '새 공부 목표를 추가했습니다.');
+    }
     editingGoalId = null;
-    goalSettingsModal();
     refreshGoalsSection();
-    toast(wasEdit ? '목표를 수정했습니다.' : '새 공부 목표를 추가했습니다.');
+    if (goalReturnToManage) goalManageModal();
+    else dialog.close();
   } catch (err) {
     toast(err?.message || '목표를 저장하지 못했습니다.');
   }
@@ -1415,6 +1630,7 @@ dialog.addEventListener('cancel', e => {
 dialog.addEventListener('close', () => {
   pendingReset = null;
   editingGoalId = null;
+  goalReturnToManage = false;
   refreshDeviceView();
 });
 document.addEventListener('focusout', e => {
