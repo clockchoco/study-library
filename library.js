@@ -458,110 +458,146 @@ function streakSummaryText(streak, todaySummary) {
   else parts.push('매일 100% 달성 시 누적');
   return parts.join(' · ');
 }
+function subjectTone(category) {
+  const idx = order.indexOf(category);
+  return ['sage', 'blue', 'clay', 'plum', 'wheat'][idx >= 0 ? idx % 5 : 0];
+}
+function totalQuestionProgress(items) {
+  let cur = 0, tgt = 0;
+  for (const it of items) {
+    if (it.type !== 'count' || it.unit !== '문항') continue;
+    const e = goals.evalItem(it);
+    cur += Math.min(e.current, e.target);
+    tgt += e.target;
+  }
+  return {cur, tgt};
+}
 function renderGoalItemRow(item, interactive) {
   const e = goals.evalItem(item);
   const isScope = item.link?.kind === 'scope';
-  const parentPath = isScope ? goals.scopeParentPath(item.link) : '';
-  const rightOnlyBadge = item.link?.rightOnly ? '<span class="goal-link-tag">정답만</span>' : '';
+  const rightOnlyBadge = item.link?.rightOnly ? '<span class="goal-right-tag">정답만</span>' : '';
 
   if (item.type === 'check') {
     const subText = e.done ? '완료됨' : '체크하여 완료';
-    return `<div class="goal-item ${e.done ? 'is-done' : ''}">
-      ${interactive
-        ? `<button class="goal-check" data-goal-toggle="${esc(item.id)}" aria-pressed="${e.done}" aria-label="${esc(item.title)} ${e.done ? '완료 해제' : '완료 표시'}">${e.done ? '✓' : ''}</button>`
-        : `<span class="goal-check readonly" aria-hidden="true">${e.done ? '✓' : ''}</span>`}
-      <div class="goal-info">
-        ${parentPath ? `<span class="goal-crumb">${esc(parentPath)}</span>` : ''}
-        <div class="goal-info-top"><strong>${esc(item.title)}</strong>${rightOnlyBadge}</div>
-        <small>${esc(subText)}</small>
+    return `<div class="goal-row is-check ${e.done ? 'is-done' : ''}">
+      <div class="goal-row-left">
+        ${interactive
+          ? `<button class="goal-check" data-goal-toggle="${esc(item.id)}" aria-pressed="${e.done}" aria-label="${esc(item.title)} ${e.done ? '완료 해제' : '완료 표시'}">${e.done ? '✓' : ''}</button>`
+          : `<span class="goal-check readonly" aria-hidden="true">${e.done ? '✓' : ''}</span>`}
+        <div class="goal-row-main">
+          <div class="goal-row-title"><strong>${esc(item.title)}</strong>${rightOnlyBadge}</div>
+          <div class="goal-row-meta">${esc(subText)}</div>
+        </div>
       </div>
-      <span class="goal-state ${e.done ? 'done' : ''}">${e.done ? '완료' : '미완료'}</span>
+      <div class="goal-row-right">
+        <span class="goal-state ${e.done ? 'done' : ''}">${e.done ? '완료' : '미완료'}</span>
+      </div>
     </div>`;
   }
 
-  const detailParts = [];
-  if (item.reason) detailParts.push(item.reason);
-  if (e.hasLink) {
-    if (e.autoCount > 0 || e.manualDelta !== 0) {
-      detailParts.push(`자동 ${fmt(e.autoCount)}`);
-      if (e.manualDelta !== 0) detailParts.push(`수동 ${e.manualDelta > 0 ? '+' : ''}${fmt(e.manualDelta)}`);
-    } else if (interactive && !item.reason) {
-      detailParts.push('문제 풀이 시 자동 반영');
-    }
-  } else if (!interactive) {
-    detailParts.push(e.done ? '목표 달성' : `${fmt(Math.max(0, e.target - e.current))}${item.unit} 남음`);
-  }
   const pct = Math.round(e.ratio * 100);
-  const unitLabel = item.unit ? item.unit : '';
+  const unitLabel = item.unit || '';
   const canSolve = Boolean(goals.linkScope(item.link));
-  const legacyTag = !isScope && e.hasLink ? `<span class="goal-link-tag">${esc(goals.linkLabel(item.link))}</span>` : '';
   const canSwap = interactive && item.auto && !e.done;
 
-  return `<div class="goal-item ${e.done ? 'is-done' : ''}">
-    <span class="goal-count-mark ${e.done ? 'done' : ''}" aria-hidden="true">${e.done ? '✓' : '◎'}</span>
-    <div class="goal-info">
-      ${parentPath ? `<span class="goal-crumb">${esc(parentPath)}</span>` : ''}
-      <div class="goal-info-top"><strong>${esc(item.title)}</strong>${legacyTag}${rightOnlyBadge}</div>
-      <div class="goal-mini-bar"><div class="bar" aria-hidden="true"><i style="width:${pct}%"></i></div></div>
-      ${detailParts.length ? `<small>${esc(detailParts.join(' · '))}</small>` : ''}
+  let subjTag;
+  if (isScope && item.link.category) {
+    const tone = e.done ? 'is-done' : subjectTone(item.link.category);
+    subjTag = `<span class="goal-subj-pill ${tone}">${e.done ? '✓ ' : ''}${esc(item.link.category)}</span>`;
+  } else if (e.hasLink) {
+    subjTag = `<span class="goal-subj-pill ${e.done ? 'is-done' : 'sage'}">${e.done ? '✓ ' : ''}${esc(goals.linkLabel(item.link))}</span>`;
+  } else {
+    subjTag = `<span class="goal-subj-pill ${e.done ? 'is-done' : 'wheat'}">${e.done ? '✓ ' : ''}직접</span>`;
+  }
+
+  const metaParts = [];
+  if (isScope && item.link.topic) metaParts.push(item.link.topic);
+  if (item.reason) metaParts.push(item.reason);
+  if (e.hasLink && (e.autoCount > 0 || e.manualDelta !== 0)) {
+    metaParts.push(`자동 ${fmt(e.autoCount)}`);
+    if (e.manualDelta !== 0) metaParts.push(`수동 ${e.manualDelta > 0 ? '+' : ''}${fmt(e.manualDelta)}`);
+  } else if (!interactive && !item.reason) {
+    metaParts.push(e.done ? '목표 달성' : `${fmt(Math.max(0, e.target - e.current))}${unitLabel} 남음`);
+  }
+
+  return `<div class="goal-row ${e.done ? 'is-done' : ''}">
+    <div class="goal-row-left">
+      ${subjTag}
+      <div class="goal-row-main">
+        <div class="goal-row-title"><strong>${esc(item.title)}</strong>${rightOnlyBadge}</div>
+        ${metaParts.length ? `<div class="goal-row-meta">${esc(metaParts.join(' · '))}</div>` : ''}
+      </div>
     </div>
-    <div class="goal-item-controls">
-      ${interactive
-        ? `<div class="goal-stepper">
-            <button class="goal-step-btn" data-goal-step="${esc(item.id)}" data-delta="${-item.step}" aria-label="${esc(item.title)} 감소" ${e.current <= 0 ? 'disabled' : ''}>−</button>
-            <input class="goal-num-input" type="number" min="0" max="99999" inputmode="numeric" data-goal-input="${esc(item.id)}" value="${e.current}" aria-label="${esc(item.title)} 현재 달성량">
-            <span class="goal-target">/ ${fmt(e.target)}${esc(unitLabel)}</span>
-            <button class="goal-step-btn" data-goal-step="${esc(item.id)}" data-delta="${item.step}" aria-label="${esc(item.title)} 증가">+</button>
+    <div class="goal-row-right">
+      <div class="goal-progress-wrap">
+        <div class="bar" aria-hidden="true"><i style="width:${pct}%"></i></div>
+        ${interactive
+          ? `<div class="goal-counter">
+              <button class="goal-cnt-btn" data-goal-step="${esc(item.id)}" data-delta="${-item.step}" aria-label="${esc(item.title)} 감소" ${e.current <= 0 ? 'disabled' : ''}>−</button>
+              <input class="goal-cnt-input" type="number" min="0" max="99999" inputmode="numeric" data-goal-input="${esc(item.id)}" value="${e.current}" aria-label="${esc(item.title)} 현재 달성량">
+              <span class="goal-cnt-denom">/${fmt(e.target)}</span>
+              <button class="goal-cnt-btn" data-goal-step="${esc(item.id)}" data-delta="${item.step}" aria-label="${esc(item.title)} 증가">+</button>
+            </div>`
+          : `<span class="goal-readonly-frac"><b>${fmt(e.current)}</b>/${fmt(e.target)}${esc(unitLabel)}</span>`}
+      </div>
+      ${interactive && (canSwap || canSolve)
+        ? `<div class="goal-row-actions">
+            ${canSwap ? `<button class="goal-icon-btn" data-goal-swap="${esc(item.id)}" title="${esc(item.link?.category || '')}의 다른 세부유형으로 바꾸기" aria-label="${esc(item.link?.category || item.title)} 다른 세부유형으로 변경">↻</button>` : ''}
+            ${canSolve ? `<button class="${e.done ? 'soft goal-go-done' : 'goal-go-btn'}" data-goal-start="${esc(item.id)}" aria-label="${esc(item.title)} 풀기">${e.done ? '복습' : '풀기'}</button>` : ''}
           </div>`
-        : `<div class="goal-readonly-count"><strong>${fmt(e.current)}</strong><span>/ ${fmt(e.target)}${esc(unitLabel)}</span></div>`}
-      ${canSwap ? `<button class="goal-swap-btn" data-goal-swap="${esc(item.id)}" title="이 과목의 다른 세부 주제로 바꾸기" aria-label="${esc(item.link?.category || item.title)} 다른 세부 주제로 변경">↻</button>` : ''}
-      ${interactive && canSolve ? `<button class="soft goal-solve-btn" data-goal-start="${esc(item.id)}" aria-label="${esc(item.title)} 풀기">풀기</button>` : ''}
+        : ''}
     </div>
   </div>`;
 }
-function renderGroupedGoalList(items, interactive) {
+function renderGroupedGoalList(items, interactive, cfg) {
   const psatAuto = items.filter(it => it.auto && it.autoGroup === 'PSAT');
   const majorAuto = items.filter(it => it.auto && it.autoGroup === '전공');
   const custom = items.filter(it => !it.auto);
 
   if (!psatAuto.length && !majorAuto.length) {
-    return `<div class="goal-list">${items.map(it => renderGoalItemRow(it, interactive)).join('')}</div>`;
+    return `<div class="goal-rows">${items.map(it => renderGoalItemRow(it, interactive)).join('')}</div>`;
   }
 
   const sections = [];
   if (psatAuto.length) {
     const s = goals.summarizeItems(psatAuto);
-    const totalQ = psatAuto.reduce((a, it) => a + (it.target || 0), 0);
+    const q = totalQuestionProgress(psatAuto);
     sections.push(`<div class="goal-group">
-      <div class="goal-group-head">
-        <strong>PSAT</strong>
-        <span>푼 문제수 적은 최하위 분류 · ${fmt(psatAuto.length)}과목 총 ${fmt(totalQ)}문항</span>
-        <b>${fmt(s.completed)} / ${fmt(s.total)}</b>
+      <div class="goal-group-bar">
+        <div class="goal-group-label">
+          <strong>PSAT</strong>
+          <span>과목별 최하위 세부유형 · 각 ${fmt(cfg.psatPerCategory)}문항</span>
+        </div>
+        <div class="goal-group-count"><b>${fmt(s.completed)}/${fmt(s.total)}</b><span>${fmt(q.cur)}/${fmt(q.tgt)}문항</span></div>
       </div>
-      <div class="goal-list">${psatAuto.map(it => renderGoalItemRow(it, interactive)).join('')}</div>
+      <div class="goal-rows">${psatAuto.map(it => renderGoalItemRow(it, interactive)).join('')}</div>
     </div>`);
   }
   if (majorAuto.length) {
     const s = goals.summarizeItems(majorAuto);
-    const totalQ = majorAuto.reduce((a, it) => a + (it.target || 0), 0);
+    const q = totalQuestionProgress(majorAuto);
     sections.push(`<div class="goal-group">
-      <div class="goal-group-head">
-        <strong>전공</strong>
-        <span>진행비율 낮은 ${fmt(majorAuto.length)}과목 · 총 ${fmt(totalQ)}문항</span>
-        <b>${fmt(s.completed)} / ${fmt(s.total)}</b>
+      <div class="goal-group-bar">
+        <div class="goal-group-label">
+          <strong>전공</strong>
+          <span>진행비율 낮은 ${fmt(majorAuto.length)}과목 · 각 ${fmt(cfg.majorPerCategory)}문항</span>
+        </div>
+        <div class="goal-group-count"><b>${fmt(s.completed)}/${fmt(s.total)}</b><span>${fmt(q.cur)}/${fmt(q.tgt)}문항</span></div>
       </div>
-      <div class="goal-list">${majorAuto.map(it => renderGoalItemRow(it, interactive)).join('')}</div>
+      <div class="goal-rows">${majorAuto.map(it => renderGoalItemRow(it, interactive)).join('')}</div>
     </div>`);
   }
   if (custom.length) {
     const s = goals.summarizeItems(custom);
     sections.push(`<div class="goal-group">
-      <div class="goal-group-head">
-        <strong>직접 추가한 목표</strong>
-        <span>${fmt(custom.length)}개 항목</span>
-        <b>${fmt(s.completed)} / ${fmt(s.total)}</b>
+      <div class="goal-group-bar">
+        <div class="goal-group-label">
+          <strong>추가 목표</strong>
+          <span>직접 추가한 ${fmt(custom.length)}개 항목</span>
+        </div>
+        <div class="goal-group-count"><b>${fmt(s.completed)}/${fmt(s.total)}</b></div>
       </div>
-      <div class="goal-list">${custom.map(it => renderGoalItemRow(it, interactive)).join('')}</div>
+      <div class="goal-rows">${custom.map(it => renderGoalItemRow(it, interactive)).join('')}</div>
     </div>`);
   }
   return `<div class="goal-groups">${sections.join('')}</div>`;
@@ -576,6 +612,7 @@ function dailyGoalsSection() {
   const lateNight = goals.isLateNightExtension();
   const todayView = goals.getDayView(today);
   const todaySummary = goals.summarizeItems(todayView.items);
+  const todayQ = totalQuestionProgress(todayView.items);
   const streak = goals.getStreak();
   const selectedView = selectedGoalDate === today ? todayView : goals.getDayView(selectedGoalDate);
   const selectedSummary = goals.summarizeItems(selectedView.items);
@@ -602,11 +639,11 @@ function dailyGoalsSection() {
 
   let listHtml;
   if (selectedView.items.length) {
-    listHtml = renderGroupedGoalList(selectedView.items, isTodaySelected);
+    listHtml = renderGroupedGoalList(selectedView.items, isTodaySelected, cfg);
   } else if (isTodaySelected) {
     listHtml = `<div class="goal-empty">
       <p>오늘 배정된 학습 목표가 없습니다</p>
-      <small>자동 배정을 켜면 PSAT 과목별 5문항 + 전공 5과목 10문항씩 매일 자동으로 배정됩니다.</small>
+      <small>자동 배정을 켜면 PSAT 과목별 ${fmt(cfg.psatPerCategory)}문항 + 전공 ${fmt(cfg.majorSubjectCount)}과목 ${fmt(cfg.majorPerCategory)}문항씩 매일 자동 배정됩니다.</small>
       <div class="goal-empty-actions">
         <button class="primary" data-act="goal-add">+ 학습 주제 고르기</button>
         <button class="soft" data-act="goal-manage">자동 배정 설정</button>
@@ -615,88 +652,91 @@ function dailyGoalsSection() {
   } else {
     listHtml = `<div class="goal-empty">
       <p>이 날짜에 저장된 목표 기록이 없습니다.</p>
-      <small>아래 일일 메모는 날짜별로 자유롭게 남길 수 있습니다.</small>
+      <small>오른쪽 일일 메모는 날짜별로 자유롭게 남길 수 있습니다.</small>
     </div>`;
   }
 
-  const solvedCount = Object.keys(selectedView.solved || {}).length;
-  const boardNote = isTodaySelected
-    ? (cfg.autoEnabled
-      ? `진행상황 기반 자동 배정${solvedCount ? ` · 오늘 ${fmt(solvedCount)}문항 풀이` : ''} · ‘풀기’로 바로 시작`
-      : (solvedCount ? `오늘 사이트에서 ${fmt(solvedCount)}문항 풀이 · 항목별 ‘풀기’로 바로 학습` : '항목의 ‘풀기’를 누르면 해당 세부 주제로 바로 이동합니다'))
-    : (selectedView.items.length
-      ? `당시 목표 스냅샷 · ${selectedSummary.completed}/${selectedSummary.total} 완료 (${selectedSummary.percent}%)`
-      : '저장된 목표 스냅샷 없음');
+  const pastBar = isTodaySelected ? '' : `<div class="goals-past-bar">
+    <div class="goals-past-info">
+      <span class="goals-badge past">과거 스냅샷</span>
+      <strong>${esc(goals.formatKoreanDate(selectedGoalDate, false))}</strong>
+      <span>${selectedView.items.length ? `${selectedSummary.completed}/${selectedSummary.total} 완료 (${selectedSummary.percent}%)` : '저장된 목표 없음'}</span>
+    </div>
+    <button class="soft goals-back-btn" data-act="cal-today">오늘로</button>
+  </div>`;
 
   return `<div class="section-title goals-section-head">
       <div>
         <h2 id="daily-goals-title">오늘의 공부 목표</h2>
-        <p class="goals-sub">${esc(goals.formatKoreanDate(today))} 학습일 · 매일 ${esc(formatResetHour(resetHour))} 초기화 (KST)${lateNight ? ' <span class="goals-late-badge">새벽 공부 · 전날 기록 인정 중</span>' : ''}</p>
+        <p class="goals-sub">${esc(goals.formatKoreanDate(today))} · 매일 ${esc(formatResetHour(resetHour))} 초기화 (KST)${lateNight ? ' <span class="goals-late-badge">새벽 공부 · 전날 기록</span>' : ''}</p>
       </div>
       <div class="goals-head-actions">
-        ${cfg.autoEnabled && isTodaySelected ? '<button class="soft" data-act="goal-regen" title="완료하지 않은 자동 배정 항목을 현재 진행상황 기준으로 다시 뽑습니다">다시 배정</button>' : ''}
-        <button class="soft" data-act="goal-add">+ 목표 추가</button>
-        <button class="soft" data-act="goal-manage">설정</button>
+        ${cfg.autoEnabled && isTodaySelected ? '<button class="soft goals-act-btn" data-act="goal-regen" title="완료하지 않은 항목을 현재 진행상황 기준으로 다시 뽑습니다">다시 배정</button>' : ''}
+        <button class="soft goals-act-btn" data-act="goal-add">+ 목표 추가</button>
+        <button class="soft goals-act-btn" data-act="goal-manage">설정</button>
       </div>
     </div>
-    <div class="goal-summary">
-      <div class="goal-stat">
-        <div class="goal-stat-top"><span>오늘 진행률</span><i class="sage" aria-hidden="true">◎</i></div>
-        <strong>${todaySummary.percent}<small>%</small></strong>
-        <div class="bar" aria-hidden="true"><i style="width:${todaySummary.percent}%"></i></div>
-        <p class="goal-stat-note">${todaySummary.total ? `${fmt(todaySummary.completed)} / ${fmt(todaySummary.total)} 목표 완료` : '목표를 설정해 시작하세요'}</p>
+    <div class="goal-overview">
+      <div class="goal-overview-grid">
+        <div class="goal-ov-cell">
+          <span class="goal-ov-label">오늘 진행률</span>
+          <div class="goal-ov-val">
+            <strong>${todaySummary.percent}<small>%</small></strong>
+            <span class="goal-ov-meta">${todaySummary.total ? `${fmt(todaySummary.completed)}/${fmt(todaySummary.total)} 완료${todayQ.tgt ? ` · ${fmt(todayQ.cur)}/${fmt(todayQ.tgt)}문항` : ''}` : '목표를 설정하세요'}</span>
+          </div>
+        </div>
+        <div class="goal-ov-cell">
+          <span class="goal-ov-label">남은 항목</span>
+          <div class="goal-ov-val">
+            <strong>${fmt(todaySummary.remaining)}<small>개</small></strong>
+            <span class="goal-ov-meta">${esc(remainingSummaryText(todayView, todaySummary))}</span>
+          </div>
+        </div>
+        <div class="goal-ov-cell">
+          <span class="goal-ov-label">연속 달성일</span>
+          <div class="goal-ov-val">
+            <strong>${fmt(streak.current)}<small>일</small></strong>
+            <span class="goal-ov-meta">${esc(streakSummaryText(streak, todaySummary))}</span>
+          </div>
+        </div>
       </div>
-      <div class="goal-stat">
-        <div class="goal-stat-top"><span>남은 항목</span><i class="blue" aria-hidden="true">▤</i></div>
-        <strong>${fmt(todaySummary.remaining)}<small>개</small></strong>
-        <p class="goal-stat-note">${esc(remainingSummaryText(todayView, todaySummary))}</p>
-      </div>
-      <div class="goal-stat">
-        <div class="goal-stat-top"><span>연속 달성일</span><i class="wheat" aria-hidden="true">★</i></div>
-        <strong>${fmt(streak.current)}<small>일</small></strong>
-        <p class="goal-stat-note">${esc(streakSummaryText(streak, todaySummary))}</p>
-      </div>
+      <div class="goal-ov-track" aria-hidden="true"><i style="width:${todaySummary.percent}%"></i></div>
     </div>
     <div class="goals-grid">
       <div class="panel goals-board">
-        <div class="goals-board-head">
-          <div class="goals-board-title">
-            <h3>${isTodaySelected ? '오늘의 학습 목표' : `${esc(goals.formatKoreanDate(selectedGoalDate, false))} 기록`}</h3>
-            <span class="goals-badge ${isTodaySelected ? 'today' : 'past'}">${isTodaySelected ? '오늘' : '과거 스냅샷'}</span>
-          </div>
-          ${isTodaySelected ? '' : '<button class="text-btn" data-act="cal-today">오늘로 돌아가기</button>'}
-        </div>
-        <p class="goals-board-sub">${esc(boardNote)}</p>
+        ${pastBar}
         ${listHtml}
-        <div class="goal-memo-box">
+      </div>
+      <div class="goals-side">
+        <div class="panel goals-calendar" aria-label="월간 달성 캘린더">
+          <div class="cal-head">
+            <button class="soft cal-nav" data-act="cal-prev" aria-label="이전 달">←</button>
+            <div class="cal-title">
+              <strong>${cal.year}년 ${cal.month}월</strong>
+              <small>100% 달성 ${fmt(cal.achievedCount)}일 · 기록 ${fmt(cal.activeCount)}일</small>
+            </div>
+            <button class="soft cal-nav" data-act="cal-next" aria-label="다음 달" ${canGoNext ? '' : 'disabled'}>→</button>
+          </div>
+          <div class="cal-weekdays" aria-hidden="true">
+            <span>일</span><span>월</span><span>화</span><span>수</span><span>목</span><span>금</span><span>토</span>
+          </div>
+          <div class="cal-grid">${calCells}</div>
+          <div class="cal-legend">
+            <span>달성률</span>
+            <i class="lvl-0" title="기록 없음"></i>
+            <i class="lvl-1" title="1~49%"></i>
+            <i class="lvl-2" title="50~99%"></i>
+            <i class="lvl-3" title="100% 달성"></i>
+            <span class="cal-legend-memo"><b class="cal-memo-dot"></b> 메모</span>
+            <button class="text-btn cal-today-btn" data-act="cal-today">오늘</button>
+          </div>
+        </div>
+        <div class="panel goals-memo-panel">
           <div class="goal-memo-head">
             <label for="daily-memo">${isTodaySelected ? '오늘의 학습 메모' : `${esc(goals.formatKoreanDate(selectedGoalDate, false))} 메모`}</label>
             <span id="daily-memo-status" class="muted">${selectedView.memo.trim() ? '저장됨' : '자동 저장'}</span>
           </div>
-          <textarea id="daily-memo" data-memo-date="${esc(selectedGoalDate)}" rows="2" placeholder="필기 요약, 헷갈린 개념, 내일 보완할 점을 간단히 남겨 보세요.">${esc(selectedView.memo)}</textarea>
-        </div>
-      </div>
-      <div class="panel goals-calendar" aria-label="월간 달성 캘린더">
-        <div class="cal-head">
-          <button class="soft cal-nav" data-act="cal-prev" aria-label="이전 달">←</button>
-          <div class="cal-title">
-            <strong>${cal.year}년 ${cal.month}월</strong>
-            <small>100% 달성 ${fmt(cal.achievedCount)}일 · 기록 ${fmt(cal.activeCount)}일</small>
-          </div>
-          <button class="soft cal-nav" data-act="cal-next" aria-label="다음 달" ${canGoNext ? '' : 'disabled'}>→</button>
-        </div>
-        <div class="cal-weekdays" aria-hidden="true">
-          <span>일</span><span>월</span><span>화</span><span>수</span><span>목</span><span>금</span><span>토</span>
-        </div>
-        <div class="cal-grid">${calCells}</div>
-        <div class="cal-legend">
-          <span>달성률</span>
-          <i class="lvl-0" title="기록 없음"></i>
-          <i class="lvl-1" title="1~49%"></i>
-          <i class="lvl-2" title="50~99%"></i>
-          <i class="lvl-3" title="100% 달성"></i>
-          <span class="cal-legend-memo"><b class="cal-memo-dot"></b> 메모</span>
-          <button class="text-btn cal-today-btn" data-act="cal-today">오늘</button>
+          <textarea id="daily-memo" data-memo-date="${esc(selectedGoalDate)}" rows="4" placeholder="필기 요약, 헷갈린 개념, 내일 보완할 점을 간단히 남겨 보세요.">${esc(selectedView.memo)}</textarea>
         </div>
       </div>
     </div>`;
@@ -846,7 +886,7 @@ function goalManageModal() {
         <input id="goal-auto-enabled" type="checkbox" ${cfg.autoEnabled ? 'checked' : ''}>
         <span>진행상황에 따라 매일 자동 배정</span>
       </label>
-      <p class="key-note">PSAT은 푼 문제수가 가장 적은 최하위 분류를 과목마다 1개씩, 전공은 진행비율이 가장 낮은 과목과 최하위 분류를 자동 선정합니다.</p>
+      <p class="key-note">PSAT은 과목별(언어논리·자료해석·상황판단)로 푼 문제수가 적은 최하위 세부유형을 1개씩, 전공은 진행비율이 낮은 5개 과목에서 최하위 세부유형을 1개씩 자동 배정합니다.</p>
       <div class="goal-auto-grid" ${cfg.autoEnabled ? '' : 'hidden'}>
         <label>PSAT 과목당 (문항)
           <input id="goal-psat-count" type="number" min="1" max="100" value="${cfg.psatPerCategory}">
@@ -1880,6 +1920,7 @@ async function boot() {
     // The synced cursor and range may arrive in either order. Restore them together
     // before the first render, keeping an explicit incoming question link intact.
     booting = false;
+    goals?.upgradeLegacyState?.();
     restoreStudy();
     render(!profile && !sync?.code());
     watchStudyDay();

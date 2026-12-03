@@ -6,9 +6,10 @@
   const DEFAULT_SETTINGS = Object.freeze({
     resetHour: 0,
     autoEnabled: true,
-    psatPerCategory: 5,
+    psatPerCategory: 10,
     majorSubjectCount: 5,
-    majorPerCategory: 10
+    majorPerCategory: 10,
+    planVersion: 2
   });
   const SETTINGS_KEY = 'goal.settings';
   const DEF_PREFIX = 'goal.def.';
@@ -25,6 +26,16 @@
   const sessionSolved = {date: '', map: Object.create(null)};
   let cachedVirtual = null; // { date, day }
   const swapHistory = new Map(); // itemId -> Set(leafKey)
+  let regenCount = 0;
+
+  function stableHash(str) {
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  }
 
   function nowMs() {
     return deps?.now ? deps.now() : Date.now();
@@ -67,12 +78,15 @@
 
   function normalizeSettings(raw) {
     const src = raw && typeof raw === 'object' ? raw : {};
+    const ver = Number(src.planVersion) || 1;
+    const rawPsat = ver < 2 && Number(src.psatPerCategory) === 5 ? DEFAULT_SETTINGS.psatPerCategory : src.psatPerCategory;
     return {
       resetHour: clampInt(src.resetHour, 0, 11, DEFAULT_SETTINGS.resetHour),
       autoEnabled: src.autoEnabled === undefined ? DEFAULT_SETTINGS.autoEnabled : Boolean(src.autoEnabled),
-      psatPerCategory: clampInt(src.psatPerCategory, 1, 100, DEFAULT_SETTINGS.psatPerCategory),
+      psatPerCategory: clampInt(rawPsat, 1, 100, DEFAULT_SETTINGS.psatPerCategory),
       majorSubjectCount: clampInt(src.majorSubjectCount, 1, 11, DEFAULT_SETTINGS.majorSubjectCount),
-      majorPerCategory: clampInt(src.majorPerCategory, 1, 100, DEFAULT_SETTINGS.majorPerCategory)
+      majorPerCategory: clampInt(src.majorPerCategory, 1, 100, DEFAULT_SETTINGS.majorPerCategory),
+      planVersion: DEFAULT_SETTINGS.planVersion
     };
   }
 
@@ -367,7 +381,9 @@
   // --- Automatic Daily Study Planner (PSAT: solved count, Major: progress ratio) ---
 
   function pct1(ratio) {
-    return (ratio * 100).toFixed(1);
+    if (!ratio || ratio <= 0) return '0';
+    const p = ratio * 100;
+    return p >= 10 ? String(Math.round(p)) : p.toFixed(1);
   }
 
   function getRecentHistory(todayKey, lookback = 4) {
@@ -450,13 +466,12 @@
   function rankLeaves(leaves, mode, targetCount, recentLeaves, seed, excludedLeaves) {
     const candidates = leaves.filter(l => l.empty > 0);
     if (!candidates.length) return [];
-    const n = candidates.length;
-    const indexed = candidates.map((leaf, idx) => ({
+    const indexed = candidates.map(leaf => ({
       leaf,
       excluded: excludedLeaves?.has(leaf.leafKey) ? 1 : 0,
       recency: recentLeaves.get(leaf.leafKey) ?? 99, // 99 = not recent (best)
       hasEnough: leaf.empty >= targetCount ? 0 : 1,
-      rot: (idx + seed) % n
+      rot: stableHash(`${seed}|${leaf.leafKey}`)
     }));
 
     indexed.sort((a, b) => {
@@ -473,7 +488,7 @@
       if (a.recency !== b.recency) return b.recency - a.recency;
       // 4. Prefer leaves with enough unsolved questions for full target
       if (a.hasEnough !== b.hasEnough) return a.hasEnough - b.hasEnough;
-      // 5. Deterministic daily rotation among ties
+      // 5. Well-distributed deterministic rotation among ties
       return a.rot - b.rot;
     });
 
@@ -536,10 +551,10 @@
 
   function buildAutoPlanItems(todayKey, solvedMap, options = {}) {
     if (!settings.autoEnabled || !deps?.questions?.length) return [];
-    const {keepCompleted = [], excludeLeaves = new Set()} = options;
+    const {keepCompleted = [], excludeLeaves = new Set(), excludeMajorCats = new Set(), seedOffset = 0} = options;
     const {psatCats, majorCats} = collectCatalogProgress();
     const {leafRecency, majorCatRecency} = getRecentHistory(todayKey, 4);
-    const seed = Math.abs(dateDayNumber(todayKey));
+    const seed = Math.abs(dateDayNumber(todayKey) + seedOffset);
 
     const keptPsatByCat = new Map();
     const keptMajorByCat = new Map();
@@ -554,34 +569,35 @@
 
     const result = [];
 
-    // 1. PSAT: 1 leaf per PSAT category (언어논리, 자료해석, 상황판단), lowest solved count first, 5 questions each
+    // 1. PSAT: 1 leaf per PSAT category (언어논리, 자료해석, 상황판단), lowest solved count first, 10 questions each
     psatCats.forEach((cat, idx) => {
       const kept = keptPsatByCat.get(cat.category);
       if (kept) {
         result.push({...kept, link: {...kept.link}});
         return;
       }
-      const ranked = rankLeaves(cat.leafList, 'count', settings.psatPerCategory, leafRecency, seed + idx * 3, usedLeaves);
+      const ranked = rankLeaves(cat.leafList, 'count', settings.psatPerCategory, leafRecency, seed + idx * 7, usedLeaves);
       const chosen = ranked[0];
       if (!chosen) return;
       usedLeaves.add(chosen.leafKey);
       result.push(makeAutoPsatItem(chosen, settings.psatPerCategory, `auto_psat_${idx + 1}`, solvedMap));
     });
 
-    // 2. Major: pick 5 subjects by lowest progress ratio, then 1 leaf per subject by lowest progress ratio, 10 questions each
+    // 2. Major: pick 5 subjects by lowest progress ratio (rotating/shuffling ties), then 1 leaf per subject by lowest ratio, 10 questions each
     const majorTargetCats = settings.majorSubjectCount;
     const keptMajorItems = Array.from(keptMajorByCat.values());
     const remainingMajorSlots = Math.max(0, majorTargetCats - keptMajorItems.length);
 
     const eligibleMajorCats = majorCats.filter(c => c.empty > 0 && !keptMajorByCat.has(c.category));
-    const nCats = eligibleMajorCats.length;
     const rankedMajorCats = eligibleMajorCats
-      .map((cat, idx) => ({
+      .map(cat => ({
         cat,
+        excluded: excludeMajorCats.has(cat.category) ? 1 : 0,
         recency: majorCatRecency.get(cat.category) ?? 99,
-        rot: (idx + seed) % Math.max(1, nCats)
+        rot: stableHash(`${seed}|major|${cat.category}`)
       }))
       .sort((a, b) => {
+        if (a.excluded !== b.excluded) return a.excluded - b.excluded;
         const diff = a.cat.ratio - b.cat.ratio;
         if (Math.abs(diff) > EPS) return diff;
         if (a.recency !== b.recency) return b.recency - a.recency;
@@ -599,7 +615,7 @@
 
     const majorItems = [...keptMajorItems.map(it => ({...it, link: {...it.link}}))];
     rankedMajorCats.forEach((cat, idx) => {
-      const ranked = rankLeaves(cat.leafList, 'ratio', settings.majorPerCategory, leafRecency, seed + idx * 5, usedLeaves);
+      const ranked = rankLeaves(cat.leafList, 'ratio', settings.majorPerCategory, leafRecency, seed + idx * 11, usedLeaves);
       const chosen = ranked[0];
       if (!chosen) return;
       usedLeaves.add(chosen.leafKey);
@@ -764,6 +780,7 @@
   function regenerateTodayAutoPlan() {
     invalidateVirtualCache();
     swapHistory.clear();
+    regenCount++;
     const today = getStudyDateKey();
     const day = ensureTodayRecord();
     const customItems = day.items.filter(it => !it.auto);
@@ -773,13 +790,123 @@
         .filter(it => it.auto && !evalItem(it).done && it.link?.kind === 'scope')
         .map(it => leafKeyOf(it.link))
     );
+    const prevUncompletedMajorCats = new Set(
+      day.items
+        .filter(it => it.auto && it.autoGroup === '전공' && !evalItem(it).done && it.link?.kind === 'scope')
+        .map(it => it.link.category)
+        .filter(Boolean)
+    );
     const newAuto = buildAutoPlanItems(today, day.solved, {
       keepCompleted: completedAuto,
-      excludeLeaves: prevUncompletedLeaves
+      excludeLeaves: prevUncompletedLeaves,
+      excludeMajorCats: prevUncompletedMajorCats,
+      seedOffset: regenCount * 997
     });
     day.items = [...newAuto, ...customItems];
     recomputeAutoCounts(day);
     return saveDay(day);
+  }
+
+  function isLegacyV1Preset(obj) {
+    if (!obj || typeof obj !== 'object') return false;
+    const lk = obj.link || {kind: 'none'};
+    if (obj.title === 'PSAT 기출 풀기' && obj.type === 'count' && Number(obj.target) === 20 && lk.kind === 'group' && lk.value === 'PSAT') {
+      return true;
+    }
+    if (obj.title === '전공 기출 풀기' && obj.type === 'count' && Number(obj.target) === 30 && lk.kind === 'group' && lk.value === '전공') {
+      return true;
+    }
+    if (obj.title === '오답·개념 필기 정리' && obj.type === 'check' && (!lk.kind || lk.kind === 'none')) {
+      return true;
+    }
+    return false;
+  }
+
+  function upgradeLegacyState() {
+    if (!deps) return false;
+    let changed = false;
+
+    const rawSettings = deps.read(deps.prefix + SETTINGS_KEY, null);
+    if (rawSettings && typeof rawSettings === 'object' && (Number(rawSettings.planVersion) || 1) < DEFAULT_SETTINGS.planVersion) {
+      settings = normalizeSettings(rawSettings);
+      persistKey(SETTINGS_KEY, settings);
+      changed = true;
+    }
+
+    const removedLegacyIds = new Set();
+    for (const def of Array.from(defs.values())) {
+      if (isLegacyV1Preset(def)) {
+        removedLegacyIds.add(def.id);
+        defs.delete(def.id);
+        persistKey(DEF_PREFIX + def.id, null);
+        changed = true;
+      }
+    }
+
+    const today = getStudyDateKey();
+    const existing = days.get(today);
+    if (existing) {
+      const day = cloneDay(existing);
+      let dayChanged = false;
+
+      day.items = day.items.filter(it => {
+        if (!it.auto && (removedLegacyIds.has(it.id) || isLegacyV1Preset(it))) {
+          const ev = evalItem(it);
+          if (ev.current === 0 && ev.manualDelta === 0 && !ev.done) {
+            dayChanged = true;
+            return false;
+          }
+        }
+        return true;
+      });
+
+      if (dayChanged && !day.items.length && !day.memo.trim() && !Object.keys(day.solved).length) {
+        days.delete(today);
+        persistKey(DAY_PREFIX + today, null);
+        invalidateVirtualCache();
+        return true;
+      }
+
+      if (settings.autoEnabled && !day.items.some(it => it.auto)) {
+        const autoItems = buildAutoPlanItems(today, day.solved);
+        if (autoItems.length) {
+          day.items = [...autoItems, ...day.items];
+          dayChanged = true;
+        }
+      }
+
+      if (settings.autoEnabled && settings.psatPerCategory > 5) {
+        const psatUpgradeNeeded = day.items.some(
+          it => it.auto && it.autoGroup === 'PSAT' && it.target === 5 && !evalItem(it).done
+        );
+        if (psatUpgradeNeeded) {
+          const {psatCats} = collectCatalogProgress();
+          const leafEmpty = new Map();
+          for (const cat of psatCats) {
+            for (const leaf of cat.leafList) leafEmpty.set(leaf.leafKey, leaf.empty);
+          }
+          for (const it of day.items) {
+            if (it.auto && it.autoGroup === 'PSAT' && it.target === 5 && !evalItem(it).done && it.link?.kind === 'scope') {
+              const empty = leafEmpty.get(leafKeyOf(it.link)) ?? settings.psatPerCategory;
+              const nextTarget = Math.min(settings.psatPerCategory, Math.max(it.target, empty));
+              if (nextTarget !== it.target) {
+                it.target = nextTarget;
+                dayChanged = true;
+              }
+            }
+          }
+        }
+      }
+
+      if (dayChanged) {
+        recomputeAutoCounts(day);
+        saveDay(day);
+        changed = true;
+      }
+    }
+
+    if (changed) invalidateVirtualCache();
+    return changed;
   }
 
   function swapTodayAutoItem(itemId) {
@@ -1150,6 +1277,7 @@
     days.clear();
     invalidateVirtualCache();
     swapHistory.clear();
+    regenCount = 0;
     settings = {...DEFAULT_SETTINGS};
     if (!deps) return;
     const savedSettings = deps.read(deps.prefix + SETTINGS_KEY, null);
@@ -1188,6 +1316,7 @@
     days.clear();
     invalidateVirtualCache();
     swapHistory.clear();
+    regenCount = 0;
     settings = {...DEFAULT_SETTINGS};
     sessionSolved.date = '';
     sessionSolved.map = Object.create(null);
@@ -1230,6 +1359,7 @@
     invalidateVirtual: invalidateVirtualCache,
     regenerateTodayAutoPlan,
     swapTodayAutoItem,
+    upgradeLegacyState,
     evalItem,
     summarizeItems,
     toggleTodayCheck,
