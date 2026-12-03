@@ -3,19 +3,28 @@
 
   const KST_OFFSET_HOURS = 9;
   const HOUR_MS = 3600000;
-  const DEFAULT_RESET_HOUR = 0;
+  const DEFAULT_SETTINGS = Object.freeze({
+    resetHour: 0,
+    autoEnabled: true,
+    psatPerCategory: 5,
+    majorSubjectCount: 5,
+    majorPerCategory: 10
+  });
   const SETTINGS_KEY = 'goal.settings';
   const DEF_PREFIX = 'goal.def.';
   const DAY_PREFIX = 'goal.day.';
   const DEF_KEY_RE = /^goal\.def\.([\w-]{1,64})$/;
   const DAY_KEY_RE = /^goal\.day\.(\d{4}-\d{2}-\d{2})$/;
   const DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
+  const EPS = 1e-9;
 
   let deps = null;
-  let settings = {resetHour: DEFAULT_RESET_HOUR};
+  let settings = {...DEFAULT_SETTINGS};
   const defs = new Map();
   const days = new Map();
   const sessionSolved = {date: '', map: Object.create(null)};
+  let cachedVirtual = null; // { date, day }
+  const swapHistory = new Map(); // itemId -> Set(leafKey)
 
   function nowMs() {
     return deps?.now ? deps.now() : Date.now();
@@ -50,8 +59,29 @@
     return formatUtcDateKey(dt);
   }
 
+  function dateDayNumber(dateKey) {
+    const parsed = parseDateKey(dateKey);
+    if (!parsed) return 0;
+    return Math.floor(parsed.utc.getTime() / 86400000);
+  }
+
+  function normalizeSettings(raw) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    return {
+      resetHour: clampInt(src.resetHour, 0, 11, DEFAULT_SETTINGS.resetHour),
+      autoEnabled: src.autoEnabled === undefined ? DEFAULT_SETTINGS.autoEnabled : Boolean(src.autoEnabled),
+      psatPerCategory: clampInt(src.psatPerCategory, 1, 100, DEFAULT_SETTINGS.psatPerCategory),
+      majorSubjectCount: clampInt(src.majorSubjectCount, 1, 11, DEFAULT_SETTINGS.majorSubjectCount),
+      majorPerCategory: clampInt(src.majorPerCategory, 1, 100, DEFAULT_SETTINGS.majorPerCategory)
+    };
+  }
+
+  function getSettings() {
+    return {...settings};
+  }
+
   function getResetHour() {
-    return clampInt(settings.resetHour, 0, 11, DEFAULT_RESET_HOUR);
+    return settings.resetHour;
   }
 
   function getKstClock(ms = nowMs()) {
@@ -126,8 +156,7 @@
   function scopeParentPath(link) {
     const norm = normalizeLink(link);
     if (norm.kind === 'scope') {
-      const parts = [norm.group, norm.category, norm.topic].filter(Boolean);
-      return parts.join(' › ');
+      return [norm.group, norm.category, norm.topic].filter(Boolean).join(' › ');
     }
     return '';
   }
@@ -143,6 +172,10 @@
     if (norm.kind === 'group') base = `${norm.value} 풀이`;
     else if (norm.kind === 'category') base = `${norm.value} 풀이`;
     return norm.rightOnly ? `${base} (정답)` : base;
+  }
+
+  function leafKeyOf(scope) {
+    return [scope.group || '', scope.category || '', scope.topic || '', scope.subtopic || ''].join('\0');
   }
 
   function normalizeDef(raw, fallbackId) {
@@ -175,7 +208,10 @@
     const autoCount = clampInt(raw.autoCount, 0, 99999, 0);
     const manualDelta = type === 'count' ? clampInt(raw.manualDelta, -99999, 99999, 0) : 0;
     const manualDone = type === 'check' && typeof raw.manualDone === 'boolean' ? raw.manualDone : null;
-    return {id, title, type, target, unit, step, link, autoCount, manualDelta, manualDone};
+    const auto = Boolean(raw.auto);
+    const autoGroup = auto && ['PSAT', '전공'].includes(raw.autoGroup) ? raw.autoGroup : '';
+    const reason = typeof raw.reason === 'string' ? raw.reason.slice(0, 80) : '';
+    return {id, title, type, target, unit, step, link, autoCount, manualDelta, manualDone, auto, autoGroup, reason};
   }
 
   function normalizeSolvedMap(raw) {
@@ -207,7 +243,10 @@
       link: normalizeLink(def.link),
       autoCount: 0,
       manualDelta: 0,
-      manualDone: null
+      manualDone: null,
+      auto: false,
+      autoGroup: '',
+      reason: ''
     };
   }
 
@@ -259,14 +298,6 @@
       ) return def;
     }
     return null;
-  }
-
-  function getMatchingTodayItems(question) {
-    if (!question) return [];
-    const todayView = getDayView(getStudyDateKey());
-    return todayView.items
-      .filter(it => matchesLinkScope(it.link, question))
-      .map(it => ({item: it, evaluated: evalItem(it)}));
   }
 
   function computeAutoCount(link, solvedMap) {
@@ -333,12 +364,265 @@
     return {total, completed, remaining, percent, allDone, level};
   }
 
+  // --- Automatic Daily Study Planner (PSAT: solved count, Major: progress ratio) ---
+
+  function pct1(ratio) {
+    return (ratio * 100).toFixed(1);
+  }
+
+  function getRecentHistory(todayKey, lookback = 4) {
+    const leafRecency = new Map(); // leafKey -> daysAgo (1 = yesterday)
+    const majorCatRecency = new Map(); // category -> daysAgo
+    for (let ago = 1; ago <= lookback; ago++) {
+      const k = shiftDateKey(todayKey, -ago);
+      const day = days.get(k);
+      if (!day) continue;
+      for (const item of day.items) {
+        if (item.link?.kind !== 'scope') continue;
+        const lk = leafKeyOf(item.link);
+        if (!leafRecency.has(lk)) leafRecency.set(lk, ago);
+        if (item.link.group === '전공' && item.link.category && !majorCatRecency.has(item.link.category)) {
+          majorCatRecency.set(item.link.category, ago);
+        }
+      }
+    }
+    return {leafRecency, majorCatRecency};
+  }
+
+  function collectCatalogProgress() {
+    const allQs = deps?.questions || [];
+    const orderList = deps?.order || [];
+    const catOrder = name => {
+      const i = orderList.indexOf(name);
+      return i < 0 ? orderList.length : i;
+    };
+    const isSolved = q => deps?.getState ? deps.getState(q) !== 'empty' : Boolean(deps?.records?.has(q.id));
+
+    const groups = {PSAT: new Map(), 전공: new Map()};
+    for (const q of allQs) {
+      const gMap = groups[q.group];
+      if (!gMap || !q.category || !q.subtopic) continue;
+      let catEntry = gMap.get(q.category);
+      if (!catEntry) {
+        catEntry = {group: q.group, category: q.category, total: 0, done: 0, leaves: new Map()};
+        gMap.set(q.category, catEntry);
+      }
+      const done = isSolved(q) ? 1 : 0;
+      catEntry.total++;
+      catEntry.done += done;
+
+      const lKey = `${q.topic || ''}\0${q.subtopic}`;
+      let leaf = catEntry.leaves.get(lKey);
+      if (!leaf) {
+        leaf = {
+          group: q.group,
+          category: q.category,
+          topic: q.topic || '',
+          subtopic: q.subtopic,
+          leafKey: leafKeyOf(q),
+          total: 0,
+          done: 0
+        };
+        catEntry.leaves.set(lKey, leaf);
+      }
+      leaf.total++;
+      leaf.done += done;
+    }
+
+    const sortCats = map => Array.from(map.values())
+      .map(c => ({
+        ...c,
+        empty: c.total - c.done,
+        ratio: c.total ? c.done / c.total : 1,
+        orderIndex: catOrder(c.category),
+        leafList: Array.from(c.leaves.values())
+          .map(l => ({...l, empty: l.total - l.done, ratio: l.total ? l.done / l.total : 1}))
+          .sort((a, b) => a.topic.localeCompare(b.topic, 'ko') || a.subtopic.localeCompare(b.subtopic, 'ko'))
+      }))
+      .sort((a, b) => a.orderIndex - b.orderIndex || a.category.localeCompare(b.category, 'ko'));
+
+    return {
+      psatCats: sortCats(groups.PSAT),
+      majorCats: sortCats(groups.전공)
+    };
+  }
+
+  function rankLeaves(leaves, mode, targetCount, recentLeaves, seed, excludedLeaves) {
+    const candidates = leaves.filter(l => l.empty > 0);
+    if (!candidates.length) return [];
+    const n = candidates.length;
+    const indexed = candidates.map((leaf, idx) => ({
+      leaf,
+      excluded: excludedLeaves?.has(leaf.leafKey) ? 1 : 0,
+      recency: recentLeaves.get(leaf.leafKey) ?? 99, // 99 = not recent (best)
+      hasEnough: leaf.empty >= targetCount ? 0 : 1,
+      rot: (idx + seed) % n
+    }));
+
+    indexed.sort((a, b) => {
+      // 1. Respect explicit exclusions (e.g. swap or regenerate avoiding current leaf)
+      if (a.excluded !== b.excluded) return a.excluded - b.excluded;
+      // 2. Core metric: PSAT -> solved count asc; Major -> progress ratio asc
+      if (mode === 'count') {
+        if (a.leaf.done !== b.leaf.done) return a.leaf.done - b.leaf.done;
+      } else {
+        const diff = a.leaf.ratio - b.leaf.ratio;
+        if (Math.abs(diff) > EPS) return diff;
+      }
+      // 3. Avoid leaves assigned in recent days when tied
+      if (a.recency !== b.recency) return b.recency - a.recency;
+      // 4. Prefer leaves with enough unsolved questions for full target
+      if (a.hasEnough !== b.hasEnough) return a.hasEnough - b.hasEnough;
+      // 5. Deterministic daily rotation among ties
+      return a.rot - b.rot;
+    });
+
+    return indexed.map(x => x.leaf);
+  }
+
+  function makeAutoPsatItem(leaf, targetCount, slotId, solvedMap) {
+    const target = Math.min(targetCount, Math.max(1, leaf.empty));
+    const link = {
+      kind: 'scope',
+      group: 'PSAT',
+      category: leaf.category,
+      topic: leaf.topic,
+      subtopic: leaf.subtopic,
+      rightOnly: false
+    };
+    return {
+      id: slotId,
+      title: leaf.subtopic,
+      type: 'count',
+      target,
+      unit: '문항',
+      step: 1,
+      link,
+      autoCount: computeAutoCount(link, solvedMap),
+      manualDelta: 0,
+      manualDone: null,
+      auto: true,
+      autoGroup: 'PSAT',
+      reason: `푼 ${leaf.done}문항 · 미풀이 ${leaf.empty}문항`
+    };
+  }
+
+  function makeAutoMajorItem(cat, leaf, targetCount, slotId, solvedMap) {
+    const target = Math.min(targetCount, Math.max(1, leaf.empty));
+    const link = {
+      kind: 'scope',
+      group: '전공',
+      category: leaf.category,
+      topic: leaf.topic,
+      subtopic: leaf.subtopic,
+      rightOnly: false
+    };
+    return {
+      id: slotId,
+      title: leaf.subtopic,
+      type: 'count',
+      target,
+      unit: '문항',
+      step: 1,
+      link,
+      autoCount: computeAutoCount(link, solvedMap),
+      manualDelta: 0,
+      manualDone: null,
+      auto: true,
+      autoGroup: '전공',
+      reason: `과목 ${pct1(cat.ratio)}% · 분류 ${pct1(leaf.ratio)}%`
+    };
+  }
+
+  function buildAutoPlanItems(todayKey, solvedMap, options = {}) {
+    if (!settings.autoEnabled || !deps?.questions?.length) return [];
+    const {keepCompleted = [], excludeLeaves = new Set()} = options;
+    const {psatCats, majorCats} = collectCatalogProgress();
+    const {leafRecency, majorCatRecency} = getRecentHistory(todayKey, 4);
+    const seed = Math.abs(dateDayNumber(todayKey));
+
+    const keptPsatByCat = new Map();
+    const keptMajorByCat = new Map();
+    const usedLeaves = new Set(excludeLeaves);
+
+    for (const item of keepCompleted) {
+      if (!item.auto || item.link?.kind !== 'scope') continue;
+      usedLeaves.add(leafKeyOf(item.link));
+      if (item.autoGroup === 'PSAT') keptPsatByCat.set(item.link.category, item);
+      else if (item.autoGroup === '전공') keptMajorByCat.set(item.link.category, item);
+    }
+
+    const result = [];
+
+    // 1. PSAT: 1 leaf per PSAT category (언어논리, 자료해석, 상황판단), lowest solved count first, 5 questions each
+    psatCats.forEach((cat, idx) => {
+      const kept = keptPsatByCat.get(cat.category);
+      if (kept) {
+        result.push({...kept, link: {...kept.link}});
+        return;
+      }
+      const ranked = rankLeaves(cat.leafList, 'count', settings.psatPerCategory, leafRecency, seed + idx * 3, usedLeaves);
+      const chosen = ranked[0];
+      if (!chosen) return;
+      usedLeaves.add(chosen.leafKey);
+      result.push(makeAutoPsatItem(chosen, settings.psatPerCategory, `auto_psat_${idx + 1}`, solvedMap));
+    });
+
+    // 2. Major: pick 5 subjects by lowest progress ratio, then 1 leaf per subject by lowest progress ratio, 10 questions each
+    const majorTargetCats = settings.majorSubjectCount;
+    const keptMajorItems = Array.from(keptMajorByCat.values());
+    const remainingMajorSlots = Math.max(0, majorTargetCats - keptMajorItems.length);
+
+    const eligibleMajorCats = majorCats.filter(c => c.empty > 0 && !keptMajorByCat.has(c.category));
+    const nCats = eligibleMajorCats.length;
+    const rankedMajorCats = eligibleMajorCats
+      .map((cat, idx) => ({
+        cat,
+        recency: majorCatRecency.get(cat.category) ?? 99,
+        rot: (idx + seed) % Math.max(1, nCats)
+      }))
+      .sort((a, b) => {
+        const diff = a.cat.ratio - b.cat.ratio;
+        if (Math.abs(diff) > EPS) return diff;
+        if (a.recency !== b.recency) return b.recency - a.recency;
+        return a.rot - b.rot;
+      })
+      .slice(0, remainingMajorSlots)
+      .map(x => x.cat);
+
+    // Keep consistent subject display order among selected major items
+    const orderList = deps?.order || [];
+    const catRank = name => {
+      const i = orderList.indexOf(name);
+      return i < 0 ? orderList.length : i;
+    };
+
+    const majorItems = [...keptMajorItems.map(it => ({...it, link: {...it.link}}))];
+    rankedMajorCats.forEach((cat, idx) => {
+      const ranked = rankLeaves(cat.leafList, 'ratio', settings.majorPerCategory, leafRecency, seed + idx * 5, usedLeaves);
+      const chosen = ranked[0];
+      if (!chosen) return;
+      usedLeaves.add(chosen.leafKey);
+      const slotId = `auto_major_${catRank(cat.category) + 1}`;
+      majorItems.push(makeAutoMajorItem(cat, chosen, settings.majorPerCategory, slotId, solvedMap));
+    });
+
+    majorItems.sort((a, b) => catRank(a.link.category) - catRank(b.link.category));
+    result.push(...majorItems);
+    return result;
+  }
+
+  function invalidateVirtualCache() {
+    cachedVirtual = null;
+  }
+
   function persistKey(shortKey, value, sync = true) {
     deps.persist(deps.prefix + shortKey, value, sync);
   }
 
   function saveDay(day, sync = true) {
     days.set(day.date, day);
+    if (cachedVirtual?.date === day.date) cachedVirtual = null;
     persistKey(DAY_PREFIX + day.date, day, sync);
     return day;
   }
@@ -361,13 +645,29 @@
   }
 
   function buildVirtualToday(today) {
+    if (cachedVirtual && cachedVirtual.date === today) {
+      const copy = cloneDay(cachedVirtual.day);
+      const solved = collectSeededTodaySolved(today);
+      Object.assign(copy.solved, solved);
+      recomputeAutoCounts(copy);
+      return {...copy, virtual: true};
+    }
     const solved = collectSeededTodaySolved(today);
-    const items = listDefs().map(def => {
+    const autoItems = buildAutoPlanItems(today, solved);
+    const customItems = listDefs().map(def => {
       const item = makeSnapshotItemFromDef(def);
       item.autoCount = computeAutoCount(item.link, solved);
       return item;
     });
-    return {date: today, resetHour: getResetHour(), memo: '', solved, items, virtual: true};
+    const day = {
+      date: today,
+      resetHour: getResetHour(),
+      memo: '',
+      solved,
+      items: [...autoItems, ...customItems]
+    };
+    cachedVirtual = {date: today, day: cloneDay(day)};
+    return {...day, virtual: true};
   }
 
   function getDayView(dateKey) {
@@ -405,6 +705,14 @@
     return base;
   }
 
+  function lockTodayPlan() {
+    const today = getStudyDateKey();
+    if (days.has(today)) return days.get(today);
+    const day = ensureTodayRecord();
+    if (!day.items.length) return day;
+    return saveDay(day);
+  }
+
   function recomputeAutoCounts(day) {
     for (const item of day.items) {
       if (item.link && item.link.kind !== 'none') {
@@ -416,26 +724,108 @@
   }
 
   function syncTodaySnapshotWithDefs() {
+    invalidateVirtualCache();
     const today = getStudyDateKey();
     const existing = days.get(today);
     if (!existing) return;
-    const prevById = new Map(existing.items.map(it => [it.id, it]));
+    const prevCustomById = new Map(existing.items.filter(it => !it.auto).map(it => [it.id, it]));
+    const keptAuto = existing.items.filter(it => it.auto).map(it => ({...it, link: {...it.link}}));
     const next = cloneDay(existing);
     next.resetHour = getResetHour();
-    next.items = listDefs().map(def => {
-      const prev = prevById.get(def.id);
+    const nextCustom = listDefs().map(def => {
+      const prev = prevCustomById.get(def.id);
       const item = makeSnapshotItemFromDef(def);
       if (prev) {
-        if (item.type === 'count' && prev.type === 'count') {
-          item.manualDelta = prev.manualDelta;
-        } else if (item.type === 'check' && prev.type === 'check') {
-          item.manualDone = prev.manualDone;
-        }
+        if (item.type === 'count' && prev.type === 'count') item.manualDelta = prev.manualDelta;
+        else if (item.type === 'check' && prev.type === 'check') item.manualDone = prev.manualDone;
       }
       item.autoCount = computeAutoCount(item.link, next.solved);
       return item;
     });
+    next.items = [...keptAuto, ...nextCustom];
     saveDay(next);
+  }
+
+  function regenerateTodayAutoPlan() {
+    invalidateVirtualCache();
+    swapHistory.clear();
+    const today = getStudyDateKey();
+    const day = ensureTodayRecord();
+    const customItems = day.items.filter(it => !it.auto);
+    const completedAuto = day.items.filter(it => it.auto && evalItem(it).done);
+    const prevUncompletedLeaves = new Set(
+      day.items
+        .filter(it => it.auto && !evalItem(it).done && it.link?.kind === 'scope')
+        .map(it => leafKeyOf(it.link))
+    );
+    const newAuto = buildAutoPlanItems(today, day.solved, {
+      keepCompleted: completedAuto,
+      excludeLeaves: prevUncompletedLeaves
+    });
+    day.items = [...newAuto, ...customItems];
+    recomputeAutoCounts(day);
+    return saveDay(day);
+  }
+
+  function swapTodayAutoItem(itemId) {
+    const today = getStudyDateKey();
+    const day = ensureTodayRecord();
+    const idx = day.items.findIndex(it => it.id === itemId && it.auto && it.link?.kind === 'scope');
+    if (idx < 0) return null;
+    const targetItem = day.items[idx];
+    const group = targetItem.autoGroup || targetItem.link.group;
+    const category = targetItem.link.category;
+    const currentLeafKey = leafKeyOf(targetItem.link);
+
+    let tried = swapHistory.get(itemId);
+    if (!tried) {
+      tried = new Set();
+      swapHistory.set(itemId, tried);
+    }
+    tried.add(currentLeafKey);
+
+    const {psatCats, majorCats} = collectCatalogProgress();
+    const catList = group === 'PSAT' ? psatCats : majorCats;
+    const cat = catList.find(c => c.category === category);
+    if (!cat) return null;
+
+    const {leafRecency} = getRecentHistory(today, 4);
+    const seed = Math.abs(dateDayNumber(today));
+    const targetCount = group === 'PSAT' ? settings.psatPerCategory : settings.majorPerCategory;
+    const mode = group === 'PSAT' ? 'count' : 'ratio';
+
+    const otherUsed = new Set(
+      day.items
+        .filter((it, i) => i !== idx && it.link?.kind === 'scope')
+        .map(it => leafKeyOf(it.link))
+    );
+    const exclude = new Set([...otherUsed, ...tried]);
+    let ranked = rankLeaves(cat.leafList, mode, targetCount, leafRecency, seed, exclude);
+    let chosen = ranked.find(l => !exclude.has(l.leafKey));
+    if (!chosen) {
+      // Cycled through all leaves in this category -> restart excluding only current & other active items
+      tried.clear();
+      tried.add(currentLeafKey);
+      const fallbackExclude = new Set([...otherUsed, currentLeafKey]);
+      ranked = rankLeaves(cat.leafList, mode, targetCount, leafRecency, seed, fallbackExclude);
+      chosen = ranked.find(l => !fallbackExclude.has(l.leafKey));
+    }
+    if (!chosen) return null;
+
+    const replacement = group === 'PSAT'
+      ? makeAutoPsatItem(chosen, targetCount, targetItem.id, day.solved)
+      : makeAutoMajorItem(cat, chosen, targetCount, targetItem.id, day.solved);
+    day.items[idx] = replacement;
+    saveDay(day);
+    return replacement;
+  }
+
+  function getMatchingTodayItems(question) {
+    if (!question) return [];
+    const todayView = getDayView(getStudyDateKey());
+    return todayView.items
+      .filter(it => matchesLinkScope(it.link, question))
+      .map(it => ({item: it, evaluated: evalItem(it)}));
   }
 
   function generateId() {
@@ -471,6 +861,7 @@
     persistKey(DEF_PREFIX + def.id, def);
     const today = getStudyDateKey();
     if (!days.has(today) && Object.keys(collectSeededTodaySolved(today)).length > 0) {
+      invalidateVirtualCache();
       saveDay(ensureTodayRecord());
     } else {
       syncTodaySnapshotWithDefs();
@@ -504,12 +895,41 @@
     return true;
   }
 
-  function setResetHour(hour) {
-    const nextHour = clampInt(hour, 0, 11, DEFAULT_RESET_HOUR);
-    if (nextHour === getResetHour()) return nextHour;
-    settings = {resetHour: nextHour};
+  function updateSettings(patch) {
+    const prev = settings;
+    const next = normalizeSettings({...settings, ...patch});
+    const changed = Object.keys(next).some(k => next[k] !== prev[k]);
+    if (!changed) return getSettings();
+    const autoPlanChanged =
+      next.autoEnabled !== prev.autoEnabled ||
+      next.psatPerCategory !== prev.psatPerCategory ||
+      next.majorSubjectCount !== prev.majorSubjectCount ||
+      next.majorPerCategory !== prev.majorPerCategory;
+    settings = next;
+    invalidateVirtualCache();
     persistKey(SETTINGS_KEY, settings);
-    return nextHour;
+
+    // If auto plan parameters changed and today already has a saved snapshot, update uncompleted auto items cleanly
+    const today = getStudyDateKey();
+    if (autoPlanChanged && days.has(today)) {
+      const day = cloneDay(days.get(today));
+      const customItems = day.items.filter(it => !it.auto);
+      if (!next.autoEnabled) {
+        day.items = customItems;
+      } else {
+        const completedAuto = day.items.filter(it => it.auto && evalItem(it).done);
+        const rebuiltAuto = buildAutoPlanItems(today, day.solved, {keepCompleted: completedAuto});
+        day.items = [...rebuiltAuto, ...customItems];
+      }
+      recomputeAutoCounts(day);
+      saveDay(day);
+    }
+    return getSettings();
+  }
+
+  function setResetHour(hour) {
+    updateSettings({resetHour: hour});
+    return getResetHour();
   }
 
   function toggleTodayCheck(goalId) {
@@ -579,10 +999,11 @@
     }
     sessionSolved.map[question.id] = result;
 
-    if (!defs.size && !days.has(today)) {
+    if (!settings.autoEnabled && !defs.size && !days.has(today)) {
       return {changed: false, newlyCompleted: [], allDoneNow: false, wasAllDone: false};
     }
 
+    const hadRecord = days.has(today);
     const day = ensureTodayRecord();
     const beforeSummary = summarizeItems(day.items);
     const beforeDoneIds = new Set(day.items.filter(it => evalItem(it).done).map(it => it.id));
@@ -591,8 +1012,12 @@
     day.solved[question.id] = result;
     recomputeAutoCounts(day);
 
-    const hasLinkedGoal = day.items.some(it => it.link && it.link.kind !== 'none');
-    if (!hasLinkedGoal && prevResult === result && days.has(today)) {
+    // Only persist today's day record if a goal matched or today was already materialized
+    const matchesAnyItem = day.items.some(it => matchesLinkScope(it.link, question));
+    if (!hadRecord && !matchesAnyItem) {
+      return {changed: false, newlyCompleted: [], allDoneNow: beforeSummary.allDone, wasAllDone: beforeSummary.allDone};
+    }
+    if (hadRecord && !matchesAnyItem && prevResult === result) {
       return {changed: false, newlyCompleted: [], allDoneNow: beforeSummary.allDone, wasAllDone: beforeSummary.allDone};
     }
 
@@ -677,8 +1102,9 @@
   }
 
   function applyExternalKey(shortKey, value) {
+    invalidateVirtualCache();
     if (shortKey === SETTINGS_KEY) {
-      settings = {resetHour: clampInt(value?.resetHour, 0, 11, DEFAULT_RESET_HOUR)};
+      settings = normalizeSettings(value);
       return true;
     }
     const defMatch = DEF_KEY_RE.exec(shortKey);
@@ -707,11 +1133,13 @@
   function hydrate() {
     defs.clear();
     days.clear();
-    settings = {resetHour: DEFAULT_RESET_HOUR};
+    invalidateVirtualCache();
+    swapHistory.clear();
+    settings = {...DEFAULT_SETTINGS};
     if (!deps) return;
     const savedSettings = deps.read(deps.prefix + SETTINGS_KEY, null);
     if (savedSettings && typeof savedSettings === 'object') {
-      settings = {resetHour: clampInt(savedSettings.resetHour, 0, 11, DEFAULT_RESET_HOUR)};
+      settings = normalizeSettings(savedSettings);
     }
     try {
       for (let i = 0; i < localStorage.length; i++) {
@@ -743,7 +1171,9 @@
   function clearMemory() {
     defs.clear();
     days.clear();
-    settings = {resetHour: DEFAULT_RESET_HOUR};
+    invalidateVirtualCache();
+    swapHistory.clear();
+    settings = {...DEFAULT_SETTINGS};
     sessionSolved.date = '';
     sessionSolved.map = Object.create(null);
   }
@@ -760,6 +1190,8 @@
     snapshot,
     isGoalShortKey,
     applyExternalKey,
+    getSettings,
+    updateSettings,
     getResetHour,
     setResetHour,
     getKstClock,
@@ -779,6 +1211,10 @@
     deleteGoalDef,
     moveGoalDef,
     getDayView,
+    lockTodayPlan,
+    invalidateVirtual: invalidateVirtualCache,
+    regenerateTodayAutoPlan,
+    swapTodayAutoItem,
     evalItem,
     summarizeItems,
     toggleTodayCheck,

@@ -1987,6 +1987,8 @@ button.personal {
   flex-direction:column;
   gap:10px;
   min-width:0;
+  position:sticky;
+  top:18px;
 }
 
 .cal-head {
@@ -2331,6 +2333,9 @@ dialog[data-kind="goals"] {
   .goals-grid {
     grid-template-columns:1fr;
   }
+  .goals-calendar {
+    position:static;
+  }
 }
 
 @media(max-width:650px) {
@@ -2640,5 +2645,98 @@ dialog[data-kind="goals"] {
     grid-column:1 / -1;
     margin-top:4px;
     padding-top:8px;
+  }
+}
+
+/* Auto-assigned PSAT / Major Goal Groups */
+.goal-groups {
+  display:flex;
+  flex-direction:column;
+  gap:16px;
+}
+
+.goal-group {
+  display:flex;
+  flex-direction:column;
+  gap:8px;
+}
+
+.goal-group-head {
+  display:flex;
+  align-items:baseline;
+  gap:8px;
+  flex-wrap:wrap;
+  padding-bottom:4px;
+  border-bottom:1px solid #e7eae0;
+}
+
+.goal-group-head strong {
+  font-size:13.5px;
+  color:var(--forest);
+  letter-spacing:-.02em;
+}
+
+.goal-group-head span {
+  font-size:11.5px;
+  color:var(--muted);
+}
+
+.goal-group-head b {
+  margin-left:auto;
+  font-size:12px;
+  color:var(--forest);
+  font-variant-numeric:tabular-nums;
+}
+
+.goal-swap-btn {
+  width:32px;
+  height:32px;
+  min-height:32px;
+  padding:0;
+  border-radius:8px;
+  border:1px solid #d4dacd;
+  background:#f7f8f2;
+  color:var(--muted);
+  font-size:14px;
+  display:grid;
+  place-items:center;
+}
+
+.goal-swap-btn:hover:enabled {
+  border-color:var(--forest);
+  color:var(--forest);
+  background:#eef4ea;
+}
+
+.goal-auto-grid {
+  display:grid;
+  grid-template-columns:repeat(3,minmax(0,1fr));
+  gap:10px;
+  margin-top:12px;
+}
+
+.goal-auto-grid[hidden] {
+  display:none;
+}
+
+.goal-auto-grid label {
+  display:grid;
+  gap:5px;
+  font-size:12px;
+  font-weight:650;
+  color:var(--muted);
+}
+
+.goal-auto-grid input {
+  width:100%;
+  min-height:38px;
+  font-size:13px;
+  text-align:center;
+  font-weight:700;
+}
+
+@media(max-width:650px) {
+  .goal-auto-grid {
+    grid-template-columns:1fr;
   }
 }

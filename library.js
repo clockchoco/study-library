@@ -158,6 +158,7 @@ function applyDeviceChanges(changes) {
     persist(prefix + key, value, false);
   }
   if (booting) return;
+  if (Object.keys(changes).some(k => k.startsWith('item.'))) goals?.invalidateVirtual?.();
   if ('goal.settings' in changes) rescheduleStudyDay?.();
   if ('scope' in changes || 'last' in changes) restoreStudy();
   deferredView = true;
@@ -417,6 +418,7 @@ function openGoalAddModal(presetScope = null, editId = null, returnToManage = fa
 }
 function startGoalScope(item) {
   if (!goals || !item) return;
+  goals.lockTodayPlan();
   const sc = goals.linkScope(item.link);
   if (!sc) return;
   const items = filtered(sc);
@@ -431,6 +433,16 @@ function remainingSummaryText(todayView, todaySummary) {
   if (!todaySummary.total) return '세부 주제를 골라 오늘 풀 문항을 정해 보세요';
   if (todaySummary.allDone) return '오늘의 목표를 모두 달성했어요!';
   const pending = todayView.items.filter(it => !goals.evalItem(it).done);
+  const psatLeft = pending.filter(it => it.autoGroup === 'PSAT').length;
+  const majorLeft = pending.filter(it => it.autoGroup === '전공').length;
+  const customLeft = pending.length - psatLeft - majorLeft;
+  if (psatLeft || majorLeft) {
+    const parts = [];
+    if (psatLeft) parts.push(`PSAT ${psatLeft}`);
+    if (majorLeft) parts.push(`전공 ${majorLeft}`);
+    if (customLeft) parts.push(`추가 ${customLeft}`);
+    return parts.join(' · ') + ' 남음';
+  }
   const first = pending[0];
   const e = goals.evalItem(first);
   const left = first.type === 'count'
@@ -468,11 +480,12 @@ function renderGoalItemRow(item, interactive) {
   }
 
   const detailParts = [];
+  if (item.reason) detailParts.push(item.reason);
   if (e.hasLink) {
     if (e.autoCount > 0 || e.manualDelta !== 0) {
       detailParts.push(`자동 ${fmt(e.autoCount)}`);
       if (e.manualDelta !== 0) detailParts.push(`수동 ${e.manualDelta > 0 ? '+' : ''}${fmt(e.manualDelta)}`);
-    } else if (interactive) {
+    } else if (interactive && !item.reason) {
       detailParts.push('문제 풀이 시 자동 반영');
     }
   } else if (!interactive) {
@@ -482,6 +495,7 @@ function renderGoalItemRow(item, interactive) {
   const unitLabel = item.unit ? item.unit : '';
   const canSolve = Boolean(goals.linkScope(item.link));
   const legacyTag = !isScope && e.hasLink ? `<span class="goal-link-tag">${esc(goals.linkLabel(item.link))}</span>` : '';
+  const canSwap = interactive && item.auto && !e.done;
 
   return `<div class="goal-item ${e.done ? 'is-done' : ''}">
     <span class="goal-count-mark ${e.done ? 'done' : ''}" aria-hidden="true">${e.done ? '✓' : '◎'}</span>
@@ -500,16 +514,65 @@ function renderGoalItemRow(item, interactive) {
             <button class="goal-step-btn" data-goal-step="${esc(item.id)}" data-delta="${item.step}" aria-label="${esc(item.title)} 증가">+</button>
           </div>`
         : `<div class="goal-readonly-count"><strong>${fmt(e.current)}</strong><span>/ ${fmt(e.target)}${esc(unitLabel)}</span></div>`}
+      ${canSwap ? `<button class="goal-swap-btn" data-goal-swap="${esc(item.id)}" title="이 과목의 다른 세부 주제로 바꾸기" aria-label="${esc(item.link?.category || item.title)} 다른 세부 주제로 변경">↻</button>` : ''}
       ${interactive && canSolve ? `<button class="soft goal-solve-btn" data-goal-start="${esc(item.id)}" aria-label="${esc(item.title)} 풀기">풀기</button>` : ''}
     </div>
   </div>`;
 }
+function renderGroupedGoalList(items, interactive) {
+  const psatAuto = items.filter(it => it.auto && it.autoGroup === 'PSAT');
+  const majorAuto = items.filter(it => it.auto && it.autoGroup === '전공');
+  const custom = items.filter(it => !it.auto);
+
+  if (!psatAuto.length && !majorAuto.length) {
+    return `<div class="goal-list">${items.map(it => renderGoalItemRow(it, interactive)).join('')}</div>`;
+  }
+
+  const sections = [];
+  if (psatAuto.length) {
+    const s = goals.summarizeItems(psatAuto);
+    const totalQ = psatAuto.reduce((a, it) => a + (it.target || 0), 0);
+    sections.push(`<div class="goal-group">
+      <div class="goal-group-head">
+        <strong>PSAT</strong>
+        <span>푼 문제수 적은 최하위 분류 · ${fmt(psatAuto.length)}과목 총 ${fmt(totalQ)}문항</span>
+        <b>${fmt(s.completed)} / ${fmt(s.total)}</b>
+      </div>
+      <div class="goal-list">${psatAuto.map(it => renderGoalItemRow(it, interactive)).join('')}</div>
+    </div>`);
+  }
+  if (majorAuto.length) {
+    const s = goals.summarizeItems(majorAuto);
+    const totalQ = majorAuto.reduce((a, it) => a + (it.target || 0), 0);
+    sections.push(`<div class="goal-group">
+      <div class="goal-group-head">
+        <strong>전공</strong>
+        <span>진행비율 낮은 ${fmt(majorAuto.length)}과목 · 총 ${fmt(totalQ)}문항</span>
+        <b>${fmt(s.completed)} / ${fmt(s.total)}</b>
+      </div>
+      <div class="goal-list">${majorAuto.map(it => renderGoalItemRow(it, interactive)).join('')}</div>
+    </div>`);
+  }
+  if (custom.length) {
+    const s = goals.summarizeItems(custom);
+    sections.push(`<div class="goal-group">
+      <div class="goal-group-head">
+        <strong>직접 추가한 목표</strong>
+        <span>${fmt(custom.length)}개 항목</span>
+        <b>${fmt(s.completed)} / ${fmt(s.total)}</b>
+      </div>
+      <div class="goal-list">${custom.map(it => renderGoalItemRow(it, interactive)).join('')}</div>
+    </div>`);
+  }
+  return `<div class="goal-groups">${sections.join('')}</div>`;
+}
 function dailyGoalsSection() {
   if (!goals) return '';
   syncStudyDayState();
+  const cfg = goals.getSettings();
   const today = goals.getStudyDateKey();
   const todayParsed = goals.parseDateKey(today);
-  const resetHour = goals.getResetHour();
+  const resetHour = cfg.resetHour;
   const lateNight = goals.isLateNightExtension();
   const todayView = goals.getDayView(today);
   const todaySummary = goals.summarizeItems(todayView.items);
@@ -539,13 +602,14 @@ function dailyGoalsSection() {
 
   let listHtml;
   if (selectedView.items.length) {
-    listHtml = `<div class="goal-list">${selectedView.items.map(it => renderGoalItemRow(it, isTodaySelected)).join('')}</div>`;
+    listHtml = renderGroupedGoalList(selectedView.items, isTodaySelected);
   } else if (isTodaySelected) {
     listHtml = `<div class="goal-empty">
-      <p>오늘 풀 세부 주제를 골라 목표를 정해 보세요</p>
-      <small>3단계 최하위 분류(과목 › 단원·유형 › 세부 주제)별로 풀 문항 수를 정하면, 문제를 풀 때 자동으로 달성량이 채워집니다.<br>아래 과목별 문제집에서 세부 주제를 펼쳐 ‘목표 +’로 바로 추가할 수도 있습니다.</small>
+      <p>오늘 배정된 학습 목표가 없습니다</p>
+      <small>자동 배정을 켜면 PSAT 과목별 5문항 + 전공 5과목 10문항씩 매일 자동으로 배정됩니다.</small>
       <div class="goal-empty-actions">
         <button class="primary" data-act="goal-add">+ 학습 주제 고르기</button>
+        <button class="soft" data-act="goal-manage">자동 배정 설정</button>
       </div>
     </div>`;
   } else {
@@ -557,7 +621,9 @@ function dailyGoalsSection() {
 
   const solvedCount = Object.keys(selectedView.solved || {}).length;
   const boardNote = isTodaySelected
-    ? (solvedCount ? `오늘 사이트에서 ${fmt(solvedCount)}문항 풀이 · 항목별 ‘풀기’로 바로 학습` : '항목의 ‘풀기’를 누르면 해당 세부 주제로 바로 이동합니다')
+    ? (cfg.autoEnabled
+      ? `진행상황 기반 자동 배정${solvedCount ? ` · 오늘 ${fmt(solvedCount)}문항 풀이` : ''} · ‘풀기’로 바로 시작`
+      : (solvedCount ? `오늘 사이트에서 ${fmt(solvedCount)}문항 풀이 · 항목별 ‘풀기’로 바로 학습` : '항목의 ‘풀기’를 누르면 해당 세부 주제로 바로 이동합니다'))
     : (selectedView.items.length
       ? `당시 목표 스냅샷 · ${selectedSummary.completed}/${selectedSummary.total} 완료 (${selectedSummary.percent}%)`
       : '저장된 목표 스냅샷 없음');
@@ -568,8 +634,9 @@ function dailyGoalsSection() {
         <p class="goals-sub">${esc(goals.formatKoreanDate(today))} 학습일 · 매일 ${esc(formatResetHour(resetHour))} 초기화 (KST)${lateNight ? ' <span class="goals-late-badge">새벽 공부 · 전날 기록 인정 중</span>' : ''}</p>
       </div>
       <div class="goals-head-actions">
-        <button class="primary" data-act="goal-add">+ 목표 추가</button>
-        <button class="soft" data-act="goal-manage">목표 관리</button>
+        ${cfg.autoEnabled && isTodaySelected ? '<button class="soft" data-act="goal-regen" title="완료하지 않은 자동 배정 항목을 현재 진행상황 기준으로 다시 뽑습니다">다시 배정</button>' : ''}
+        <button class="soft" data-act="goal-add">+ 목표 추가</button>
+        <button class="soft" data-act="goal-manage">설정</button>
       </div>
     </div>
     <div class="goal-summary">
@@ -577,7 +644,7 @@ function dailyGoalsSection() {
         <div class="goal-stat-top"><span>오늘 진행률</span><i class="sage" aria-hidden="true">◎</i></div>
         <strong>${todaySummary.percent}<small>%</small></strong>
         <div class="bar" aria-hidden="true"><i style="width:${todaySummary.percent}%"></i></div>
-        <p class="goal-stat-note">${todaySummary.total ? `${fmt(todaySummary.completed)} / ${fmt(todaySummary.total)} 목표 완료` : '세부 주제를 추가해 시작하세요'}</p>
+        <p class="goal-stat-note">${todaySummary.total ? `${fmt(todaySummary.completed)} / ${fmt(todaySummary.total)} 목표 완료` : '목표를 설정해 시작하세요'}</p>
       </div>
       <div class="goal-stat">
         <div class="goal-stat-top"><span>남은 항목</span><i class="blue" aria-hidden="true">▤</i></div>
@@ -745,7 +812,8 @@ function goalManageModal() {
   editingGoalId = null;
   goalReturnToManage = false;
   const defs = goals.listDefs();
-  const resetHour = goals.getResetHour();
+  const cfg = goals.getSettings();
+  const resetHour = cfg.resetHour;
   const hourOptions = [0, 1, 2, 3, 4, 5, 6].map(h => {
     const label = h === 0 ? '00:00 (자정 · 기본)' : h === 4 ? '04:00 (새벽 4시 · 새벽 공부 추천)' : `${String(h).padStart(2, '0')}:00 (새벽 ${h}시)`;
     return `<option value="${h}" ${h === resetHour ? 'selected' : ''}>${label}</option>`;
@@ -770,9 +838,27 @@ function goalManageModal() {
           </div>
         </div>`;
       }).join('')}</div>`
-    : '<p class="muted goal-def-empty">등록된 목표가 없습니다.</p>';
+    : '<p class="muted goal-def-empty">직접 추가한 추가 목표가 없습니다.</p>';
 
-  modal('공부 목표 관리', `
+  modal('공부 목표 설정', `
+    <div class="goal-reset-row">
+      <label class="goal-checkbox">
+        <input id="goal-auto-enabled" type="checkbox" ${cfg.autoEnabled ? 'checked' : ''}>
+        <span>진행상황에 따라 매일 자동 배정</span>
+      </label>
+      <p class="key-note">PSAT은 푼 문제수가 가장 적은 최하위 분류를 과목마다 1개씩, 전공은 진행비율이 가장 낮은 과목과 최하위 분류를 자동 선정합니다.</p>
+      <div class="goal-auto-grid" ${cfg.autoEnabled ? '' : 'hidden'}>
+        <label>PSAT 과목당 (문항)
+          <input id="goal-psat-count" type="number" min="1" max="100" value="${cfg.psatPerCategory}">
+        </label>
+        <label>전공 선정 과목 수
+          <input id="goal-major-cats" type="number" min="1" max="11" value="${cfg.majorSubjectCount}">
+        </label>
+        <label>전공 과목당 (문항)
+          <input id="goal-major-count" type="number" min="1" max="100" value="${cfg.majorPerCategory}">
+        </label>
+      </div>
+    </div>
     <div class="goal-reset-row">
       <label for="goal-reset-hour">하루 초기화 시각 (한국 시간 KST)
         <select id="goal-reset-hour">${hourOptions}</select>
@@ -780,13 +866,13 @@ function goalManageModal() {
       <p class="key-note">설정한 시각 이전의 새벽 공부는 전날 기록으로 인정됩니다.</p>
     </div>
     <div class="goal-modal-block">
-      <h3>매일 반복 목표 (${fmt(defs.length)}개)</h3>
+      <h3>직접 추가한 반복 목표 (${fmt(defs.length)}개)</h3>
       ${defList}
-      <p class="key-note">목표를 수정하거나 삭제해도 과거 날짜의 달성 기록 스냅샷은 그대로 보존됩니다.</p>
+      <p class="key-note">설정을 변경하거나 목표를 삭제해도 과거 날짜의 달성 기록 스냅샷은 그대로 보존됩니다.</p>
     </div>
     <div class="modal-footer">
       <button class="soft" type="button" data-act="close">닫기</button>
-      <button class="primary" type="button" data-act="goal-add-from-manage">+ 새 목표 추가</button>
+      <button class="primary" type="button" data-act="goal-add-from-manage">+ 추가 목표 만들기</button>
     </div>`, 'goals');
 }
 function asideGoalsHtml(q) {
@@ -1180,6 +1266,7 @@ function confirmReset() {
     const last = read(prefix + 'last', null);
     if (items.some(q => q.id === last)) persist(prefix + 'last', null, false);
     if (syncReady) window.LibrarySync.reset(items.map(q => 'item.' + q.id));
+    goals?.invalidateVirtual?.();
   }
   pendingReset = null;
   if (origin !== 'draft') dialog.close();
@@ -1268,6 +1355,14 @@ function action(name, el) {
     case 'confirm-reset':
       confirmReset();
       break;
+    case 'goal-regen':
+      if (goals) {
+        flushPendingMemo();
+        goals.regenerateTodayAutoPlan();
+        refreshGoalsSection();
+        toast('현재 진행상황 기준으로 오늘의 자동 배정을 새로 뽑았습니다.');
+      }
+      break;
     case 'goal-add':
       flushPendingMemo();
       openGoalAddModal(null, null, false);
@@ -1351,6 +1446,19 @@ document.addEventListener('click', e => {
       const btn = main.querySelector(`[data-goal-step="${CSS.escape(id)}"][data-delta="${delta}"]`);
       if (btn && !btn.disabled) btn.focus({preventScroll: true});
       if (res.summary.allDone && !beforeAll) toast('오늘의 공부 목표를 모두 달성했습니다!');
+    }
+    return;
+  }
+  if (el.dataset.goalSwap && goals) {
+    flushPendingMemo();
+    const id = el.dataset.goalSwap;
+    const replaced = goals.swapTodayAutoItem(id);
+    if (replaced) {
+      refreshGoalsSection();
+      main.querySelector(`[data-goal-swap="${CSS.escape(id)}"]`)?.focus({preventScroll: true});
+      toast(`‘${replaced.title}’ 주제로 바꿨습니다.`);
+    } else {
+      toast('이 과목에 변경할 다른 미풀이 세부 주제가 없습니다.');
     }
     return;
   }
@@ -1503,6 +1611,28 @@ document.addEventListener('change', e => {
       refreshGoalsSection();
       if (res.summary.allDone && !beforeAll) toast('오늘의 공부 목표를 모두 달성했습니다!');
     }
+    return;
+  }
+  if (el.id === 'goal-auto-enabled' && goals) {
+    goals.updateSettings({autoEnabled: el.checked});
+    const grid = dialog.querySelector('.goal-auto-grid');
+    if (grid) grid.hidden = !el.checked;
+    refreshGoalsSection();
+    toast(el.checked ? '진행상황 기반 자동 배정을 켰습니다.' : '자동 배정을 껐습니다.');
+    return;
+  }
+  if ((el.id === 'goal-psat-count' || el.id === 'goal-major-cats' || el.id === 'goal-major-count') && goals) {
+    const patch = {};
+    if (el.id === 'goal-psat-count') patch.psatPerCategory = Number(el.value);
+    if (el.id === 'goal-major-cats') patch.majorSubjectCount = Number(el.value);
+    if (el.id === 'goal-major-count') patch.majorPerCategory = Number(el.value);
+    const updated = goals.updateSettings(patch);
+    el.value = String(
+      el.id === 'goal-psat-count' ? updated.psatPerCategory :
+      el.id === 'goal-major-cats' ? updated.majorSubjectCount : updated.majorPerCategory
+    );
+    refreshGoalsSection();
+    toast('자동 배정 설정을 저장했습니다.');
     return;
   }
   if (el.id === 'goal-reset-hour' && goals) {
@@ -1725,7 +1855,7 @@ async function boot() {
     };
     questions.sort((a, b) => position(a) - position(b));
     hydrate();
-    goals?.init({prefix, read, persist, byId, records, getState: state});
+    goals?.init({prefix, read, persist, byId, records, getState: state, questions, order});
     const sync = window.LibrarySync;
     const profile = window.LibraryPrivate?.pairingCode() || incomingPair;
     if (sync) {
