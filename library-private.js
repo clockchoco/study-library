@@ -78,7 +78,7 @@
         if (!response.ok) throw new Error('Manifest unavailable');
         const m = await response.json();
         if (m.version !== 1 || typeof m.sync !== 'string' || !blobPath.test(m.sync) ||
-            !Array.isArray(m.catalogs) || m.catalogs.length !== (isPublic ? 0 : 2) ||
+            !Array.isArray(m.catalogs) || m.catalogs.length !== (isPublic ? 0 : 3) ||
             !m.catalogs.every(path => typeof path === 'string' && blobPath.test(path))) {
           throw new Error('Invalid manifest');
         }

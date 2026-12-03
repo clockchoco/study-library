@@ -10,9 +10,12 @@ const emptyScope = () => ({group: '', category: '', topic: '', subtopic: ''});
 const questions = [], byId = new Map(), records = new Map();
 const order = [
   '언어논리', '자료해석', '상황판단', '컴퓨터구조', '운영체제', '자료구조', '알고리즘', '프로그래밍언어',
-  '데이터베이스', '소프트웨어공학', '네트워크', '정보보호', '인공지능·데이터분석', '최신IT·정보시스템'
+  '데이터베이스', '소프트웨어공학', '네트워크', '정보보호', '인공지능·데이터분석', '최신IT·정보시스템',
+  '의사소통능력', '수리능력', '문제해결능력', '자기관리능력', '대인관계능력', '디지털능력', '직업윤리'
 ];
-const glyphs = ['Aa', '▥', '◇', '⌘', '⊞', '⌬', 'ƒ', '{ }', '▤', '⎔', '◎', '◈', '✧', '▦'];
+const glyphs = ['Aa', '▥', '◇', '⌘', '⊞', '⌬', 'ƒ', '{ }', '▤', '⎔', '◎', '◈', '✧', '▦',
+  '≡', '∑', '❖', '◔', '⋈', '⬡', '◈'];
+const circledNums = ['①', '②', '③', '④', '⑤'];
 const stateNames = {
   empty: '미풀이',
   right: '정답',
@@ -216,6 +219,8 @@ function options(values, sel, all) {
       values.map(v => `<option value="${esc(v)}" ${v === sel ? 'selected' : ''}>${esc(v)}</option>`).join('');
 }
 function rangeLabels(group) {
+  if (group === 'NCS 모듈형')
+    return {group: '문제집', category: '영역', topic: '하위능력', subtopic: '세부 개념'};
   return {group: '문제집', category: '과목', topic: group === '전공' ? '단원' : '유형',
           subtopic: group === '전공' ? '세부 주제' : '세부 유형'};
 }
@@ -988,46 +993,135 @@ function officialLink(href, label) {
     return '';
   }
 }
+const isOxQuestion = q => q?.kind === 'ox' || (q?.choices === 2 && Array.isArray(q.options) && q.options[0] === 'O' && q.options[1] === 'X');
+const isTextQuestion = q => Boolean(q && !(q.images?.length) && q.stem);
+const formatAnswerLabel = (q, v) => isOxQuestion(q) ? (v === 1 ? 'O' : 'X') : v + '번';
+const formatMultiline = text => esc(text).replace(/\n/g, '<br>');
+function questionBadgesHtml(q) {
+  const badges = [];
+  if (Array.isArray(q.tags)) {
+    for (const tag of q.tags) {
+      const cls = tag === '구체계 보완' ? 'q-badge legacy' : 'q-badge';
+      badges.push(`<span class="${cls}">${esc(tag)}</span>`);
+    }
+  }
+  if (isTextQuestion(q)) {
+    badges.push(`<span class="q-badge kind${isOxQuestion(q) ? ' ox' : ''}">${isOxQuestion(q) ? 'O/X' : '4지선다'}</span>`);
+    if (q.difficulty) badges.push(`<span class="q-badge diff">난이도 ${esc(q.difficulty)}</span>`);
+    if (q.qtype) badges.push(`<span class="q-badge qtype">${esc(q.qtype)}</span>`);
+  }
+  return badges.length ? `<div class="question-badges">${badges.join('')}</div>` : '';
+}
 function questionSource(source) {
   if (!source) return '';
   const parts = [
     source.form && `<span>${esc(source.form)}책형</span>`,
+    source.area && source.subAbility && `<span>${esc(source.area)} › ${esc(source.subAbility)}</span>`,
     source.name && `<span>${esc(source.name)}</span>`,
+    source.page && `<span>${esc(source.page)}</span>`,
     officialLink(source.paper, '시험지 출처'),
+    officialLink(source.url, 'NCS 공식 자료'),
   ].filter(Boolean);
   return parts.length ? `<div class="question-source">${parts.join('')}</div>` : '';
+}
+function explanationHtml(q) {
+  if (!q?.explanation) return '';
+  const lines = String(q.explanation).split('\n').map(s => s.trim()).filter(Boolean);
+  const mainLines = [];
+  const bullets = [];
+  for (const line of lines) {
+    if (line.startsWith('• ')) bullets.push(line.slice(2).trim());
+    else mainLines.push(line);
+  }
+  const src = q.source;
+  const srcParts = src ? [
+    src.area && src.subAbility ? `${src.area} › ${src.subAbility}` : (src.area || src.subAbility),
+    src.name,
+    src.page,
+  ].filter(Boolean) : [];
+  const srcLink = src?.url ? officialLink(src.url, '공식 자료 바로가기') : '';
+  return `<div class="q-explanation">
+    <div class="exp-head">정답 및 해설</div>
+    ${mainLines.map(l => `<p class="exp-main">${esc(l)}</p>`).join('')}
+    ${bullets.length ? `<ul class="exp-list">${bullets.map(b => `<li>${esc(b)}</li>`).join('')}</ul>` : ''}
+    ${srcParts.length ? `<div class="exp-source"><span>원문 출처: ${esc(srcParts.join(' · '))}</span>${srcLink}</div>` : ''}
+  </div>`;
+}
+function paperBodyHtml(q) {
+  if (isTextQuestion(q)) {
+    return `<div class="paper paper-text">
+      <div class="q-stem"><span class="q-num">Q${esc(q.number)}.</span><span>${formatMultiline(q.stem)}</span></div>
+      ${q.passage ? `<div class="q-passage">${formatMultiline(q.passage)}</div>` : ''}
+    </div>`;
+  }
+  return `<div class="paper">${
+          (q.images || [])
+              .map(
+                  (src, i) =>
+                      `<img class="paper-image" ${window.LibraryPrivate ? '' : 'src="' + esc(src) + '"'} alt="${esc(q.category)} ${esc(q.exam)} ${
+                          esc(q.number)}번 문제${q.images.length > 1 ? ' ' + (i + 1) + '쪽' : ''}">`)
+              .join(
+                  '')}</div><div class="image-error" hidden>문제 이미지를 불러오지 못했습니다. <button class="text-btn" data-act="reload">다시 시도</button></div>`;
 }
 function answerArea(q) {
   const r = records.get(q.id), known = Boolean(q.answer?.length), locked = Boolean(r) && !editing && known;
   const choices = q.choices ?? 5, result = state(q);
+  const ox = isOxQuestion(q);
+  const hasTextOpts = isTextQuestion(q) && Array.isArray(q.options) && q.options.length > 0;
   const feedback = r && !editing ?
       `<div role="status" class="feedback ${result}"><strong>${
           {right: '정답입니다', wrong: '오답입니다', pending: '답안을 기록했습니다'}[result]}</strong><span>${
-          known                    ? '정답 ' + q.answer.map(v => v + '번').join(' · ') :
+          known                    ? '정답 ' + q.answer.map(v => formatAnswerLabel(q, v)).join(' · ') :
               result === 'pending' ? '채점 대기' :
                                      '직접 채점한 결과'}</span>${q.source?.key ? officialLink(q.source.key, '공식 정답표') : ''}</div>` :
       '';
-  return `<div class="answer-top"><h2>${choices ? '답안 선택' : '서술형 답안'}</h2>${
+  const explanation = r && !editing ? explanationHtml(q) : '';
+  let choiceHtml = '';
+  if (choices) {
+    if (ox) {
+      const oxMeta = [
+        {v: 1, mark: 'O', desc: '맞다'},
+        {v: 2, mark: 'X', desc: '틀리다'},
+      ];
+      choiceHtml = `<div class="choices choices-ox">${oxMeta.map(({v, mark, desc}) => {
+        const picked = !editing && r?.pick === v;
+        const cls = locked && q.answer.includes(v) ? 'right' :
+            picked                                 ? (locked ? 'wrong' : 'selected') :
+                                                     '';
+        return `<button data-choice="${v}" class="${cls}" aria-label="${mark} (${desc}) 선택" aria-pressed="${!!picked}" ${locked ? 'disabled' : ''}><b>${mark}</b><span>${desc}</span></button>`;
+      }).join('')}</div>`;
+    } else if (hasTextOpts) {
+      choiceHtml = `<div class="choices choices-text">${q.options.map((opt, i) => {
+        const v = i + 1, picked = !editing && r?.pick === v;
+        const cls = locked && q.answer.includes(v) ? 'right' :
+            picked                                 ? (locked ? 'wrong' : 'selected') :
+                                                     '';
+        return `<button data-choice="${v}" class="${cls}" aria-label="${v}번 선택" aria-pressed="${!!picked}" ${locked ? 'disabled' : ''}><span class="opt-num">${circledNums[i] || (v + '.')}</span><span class="opt-text">${formatMultiline(opt)}</span></button>`;
+      }).join('')}</div>`;
+    } else {
+      choiceHtml = `<div class="choices">${
+          Array
+              .from(
+                  {length: choices},
+                  (_, i) => {
+                    const v = i + 1, picked = !editing && r?.pick === v;
+                    const cls = locked && q.answer.includes(v) ? 'right' :
+                        picked                                 ? (locked ? 'wrong' : 'selected') :
+                                                                 '';
+                    return `<button data-choice="${v}" class="${cls}" aria-label="${
+                        v}번 선택" aria-pressed="${!!picked}" ${locked ? 'disabled' : ''}><b>${
+                        v}</b>번</button>`;
+                  })
+              .join('')}</div>`;
+    }
+  } else {
+    choiceHtml = `<label class="written-label" for="written">내 답안</label><textarea id="written" rows="3" placeholder="답안을 입력하세요.">${
+        esc(r?.text || '')}</textarea>`;
+  }
+  return `<div class="answer-top"><h2>${ox ? 'O / X 선택' : choices ? '답안 선택' : '서술형 답안'}</h2>${
       r ? '<button class="text-btn" data-act="retry">다시 풀기</button>' : ''}</div>
-  ${
-      choices ?
-          `<div class="choices">${
-              Array
-                  .from(
-                      {length: choices},
-                      (_, i) => {
-                        const v = i + 1, picked = !editing && r?.pick === v;
-                        const cls = locked && q.answer.includes(v) ? 'right' :
-                            picked                                 ? (locked ? 'wrong' : 'selected') :
-                                                                     '';
-                        return `<button data-choice="${v}" class="${cls}" aria-label="${
-                            v}번 선택" aria-pressed="${!!picked}" ${locked ? 'disabled' : ''}><b>${
-                            v}</b>번</button>`;
-                      })
-                  .join('')}</div>` :
-          `<label class="written-label" for="written">내 답안</label><textarea id="written" rows="3" placeholder="답안을 입력하세요.">${
-              esc(r?.text || '')}</textarea>`}
-  ${feedback}${
+  ${choiceHtml}
+  ${feedback}${explanation}${
       !known ?
           `<p class="key-note">${
               choices ?
@@ -1074,16 +1168,10 @@ function solve(remember = true) {
           <button class="range-reset reader-range-reset" data-reset="study" ${s.done ? '' : 'disabled'}>현재 범위 초기화</button>${asideGoalsHtml(q)}</aside>
   <div class="reader-column"><article class="question"><div class="question-head"><div class="crumb">${esc([
         q.group, q.category, q.topic, q.subtopic
-      ].filter(Boolean).join(' › '))}</div><div class="question-title"><h2>${esc(q.exam)} <span>${
-          esc(q.number)}번</span></h2><button class="soft capture" data-act="capture">문제 이미지 복사</button></div>${questionSource(q.source)}</div>
-  <div class="paper">${
-          q.images
-              .map(
-                  (src, i) =>
-                      `<img class="paper-image" ${window.LibraryPrivate ? '' : 'src="' + esc(src) + '"'} alt="${esc(q.category)} ${esc(q.exam)} ${
-                          esc(q.number)}번 문제${q.images.length > 1 ? ' ' + (i + 1) + '쪽' : ''}">`)
-              .join(
-                  '')}</div><div class="image-error" hidden>문제 이미지를 불러오지 못했습니다. <button class="text-btn" data-act="reload">다시 시도</button></div>
+      ].filter(Boolean).join(' › '))}</div>${questionBadgesHtml(q)}<div class="question-title"><h2>${esc(q.exam)} <span>${
+          esc(q.number)}번</span></h2><button class="soft capture" data-act="capture">${
+          isTextQuestion(q) ? '문제 텍스트 복사' : '문제 이미지 복사'}</button></div>${questionSource(q.source)}</div>
+  ${paperBodyHtml(q)}
   <div id="answer" class="answer">${
           answerArea(q)}</div></article><div class="reader-nav"><button class="soft" data-act="prev" ${
           index <= 0 ? 'disabled' : ''}>← 이전</button><button class="text-btn" data-act="list">${
@@ -1091,11 +1179,11 @@ function solve(remember = true) {
           index + 1 >= pool.length ? 'disabled' : ''}>다음 →</button></div></div></div>`;
   const errorBox = main.querySelector('.image-error');
   main.querySelectorAll('.paper-image').forEach((img, i) => {
-    img.addEventListener('error', () => { errorBox.hidden = false; });
+    img.addEventListener('error', () => { if (errorBox) errorBox.hidden = false; });
     if (window.LibraryPrivate) {
       window.LibraryPrivate.imageUrl(q.images[i]).then(url => {
         if (img.isConnected) img.src = url;
-      }).catch(() => { errorBox.hidden = false; });
+      }).catch(() => { if (errorBox) errorBox.hidden = false; });
     }
   });
 }
@@ -1245,6 +1333,25 @@ async function questionPng(q) {
   });
 }
 async function capture(q, btn) {
+  if (isTextQuestion(q)) {
+    const lines = [`[${q.exam} ${q.number}번] ${q.stem}`];
+    if (q.passage) lines.push('', q.passage);
+    if (Array.isArray(q.options) && q.options.length) {
+      lines.push('');
+      if (isOxQuestion(q)) lines.push('(O / X)');
+      else q.options.forEach((opt, i) => lines.push(`${circledNums[i] || (i + 1) + '.'} ${opt}`));
+    }
+    btn.disabled = true;
+    try {
+      await navigator.clipboard.writeText(lines.join('\n'));
+      toast('문제 텍스트를 복사했습니다.');
+    } catch {
+      toast('복사하지 못했습니다. 브라우저의 클립보드 권한을 확인해 주세요.');
+    } finally {
+      btn.disabled = false;
+    }
+    return;
+  }
   if (!navigator.clipboard?.write || !window.ClipboardItem) {
     toast('이 브라우저는 이미지 복사를 지원하지 않습니다. 최신 Safari, Chrome 또는 Edge에서 열어 주세요.');
     return;
@@ -1881,15 +1988,18 @@ function watchStudyDay() {
 }
 async function boot() {
   try {
-    const sets = window.LibraryPrivate ? await window.LibraryPrivate.loadCatalogs() : await Promise.all(['psat', 'major'].map(async (file) => {
+    const catalogFiles = ['psat', 'major', 'ncs'];
+    const catalogGroups = ['PSAT', '전공', 'NCS 모듈형'];
+    const sets = window.LibraryPrivate ? await window.LibraryPrivate.loadCatalogs() : await Promise.all(catalogFiles.map(async (file) => {
       const res = await fetch('data/' + file + '.json');
       if (!res.ok)
         throw new Error();
       return res.json();
     }));
     sets.forEach((rows, i) => {
+      const group = catalogGroups[i] || 'NCS 모듈형';
       for (const q of rows) {
-        q.group = i ? '전공' : 'PSAT';
+        q.group = group;
         byId.set(q.id, q);
         questions.push(q);
       }
