@@ -3,13 +3,15 @@
 
   const KST_OFFSET_HOURS = 9;
   const HOUR_MS = 3600000;
+  const DEFAULT_PINNED_MAJOR = Object.freeze(['소프트웨어공학', '정보보호']);
   const DEFAULT_SETTINGS = Object.freeze({
     resetHour: 0,
     autoEnabled: true,
     psatPerCategory: 10,
     majorSubjectCount: 5,
     majorPerCategory: 10,
-    planVersion: 2
+    pinnedMajorCategories: DEFAULT_PINNED_MAJOR,
+    planVersion: 3
   });
   const SETTINGS_KEY = 'goal.settings';
   const DEF_PREFIX = 'goal.def.';
@@ -20,7 +22,10 @@
   const EPS = 1e-9;
 
   let deps = null;
-  let settings = {...DEFAULT_SETTINGS};
+  let settings = {
+    ...DEFAULT_SETTINGS,
+    pinnedMajorCategories: [...DEFAULT_PINNED_MAJOR]
+  };
   const defs = new Map();
   const days = new Map();
   const sessionSolved = {date: '', map: Object.create(null)};
@@ -76,6 +81,30 @@
     return Math.floor(parsed.utc.getTime() / 86400000);
   }
 
+  function normalizePinnedMajor(raw, ver) {
+    if (Array.isArray(raw)) {
+      const seen = new Set();
+      const out = [];
+      for (const item of raw) {
+        const name = String(item || '').trim().slice(0, 80);
+        if (!name || seen.has(name)) continue;
+        seen.add(name);
+        out.push(name);
+        if (out.length >= 11) break;
+      }
+      return out;
+    }
+    return ver < 3 ? [...DEFAULT_PINNED_MAJOR] : [];
+  }
+
+  function arraysEqual(a, b) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+
   function normalizeSettings(raw) {
     const src = raw && typeof raw === 'object' ? raw : {};
     const ver = Number(src.planVersion) || 1;
@@ -86,12 +115,16 @@
       psatPerCategory: clampInt(rawPsat, 1, 100, DEFAULT_SETTINGS.psatPerCategory),
       majorSubjectCount: clampInt(src.majorSubjectCount, 1, 11, DEFAULT_SETTINGS.majorSubjectCount),
       majorPerCategory: clampInt(src.majorPerCategory, 1, 100, DEFAULT_SETTINGS.majorPerCategory),
+      pinnedMajorCategories: normalizePinnedMajor(src.pinnedMajorCategories, ver),
       planVersion: DEFAULT_SETTINGS.planVersion
     };
   }
 
   function getSettings() {
-    return {...settings};
+    return {
+      ...settings,
+      pinnedMajorCategories: [...(settings.pinnedMajorCategories || [])]
+    };
   }
 
   function getResetHour() {
@@ -583,13 +616,19 @@
       result.push(makeAutoPsatItem(chosen, settings.psatPerCategory, `auto_psat_${idx + 1}`, solvedMap));
     });
 
-    // 2. Major: pick 5 subjects by lowest progress ratio (rotating/shuffling ties), then 1 leaf per subject by lowest ratio, 10 questions each
+    // 2. Major: always include pinned subjects first, then fill remaining slots by lowest progress ratio
     const majorTargetCats = settings.majorSubjectCount;
     const keptMajorItems = Array.from(keptMajorByCat.values());
     const remainingMajorSlots = Math.max(0, majorTargetCats - keptMajorItems.length);
+    const pinnedSet = new Set(settings.pinnedMajorCategories || []);
 
     const eligibleMajorCats = majorCats.filter(c => c.empty > 0 && !keptMajorByCat.has(c.category));
-    const rankedMajorCats = eligibleMajorCats
+    const pinnedEligible = eligibleMajorCats.filter(c => pinnedSet.has(c.category));
+    const chosenPinned = pinnedEligible.slice(0, remainingMajorSlots);
+    const unpinnedSlots = Math.max(0, remainingMajorSlots - chosenPinned.length);
+
+    const chosenUnpinned = eligibleMajorCats
+      .filter(c => !pinnedSet.has(c.category))
       .map(cat => ({
         cat,
         excluded: excludeMajorCats.has(cat.category) ? 1 : 0,
@@ -603,18 +642,21 @@
         if (a.recency !== b.recency) return b.recency - a.recency;
         return a.rot - b.rot;
       })
-      .slice(0, remainingMajorSlots)
+      .slice(0, unpinnedSlots)
       .map(x => x.cat);
 
-    // Keep consistent subject display order among selected major items
+    const selectedMajorCats = [...chosenPinned, ...chosenUnpinned];
+
+    // Keep pinned subjects anchored at the top of the Major group, then consistent catalog order
     const orderList = deps?.order || [];
     const catRank = name => {
       const i = orderList.indexOf(name);
       return i < 0 ? orderList.length : i;
     };
+    const pinRank = name => (pinnedSet.has(name) ? 0 : 1);
 
     const majorItems = [...keptMajorItems.map(it => ({...it, link: {...it.link}}))];
-    rankedMajorCats.forEach((cat, idx) => {
+    selectedMajorCats.forEach((cat, idx) => {
       const ranked = rankLeaves(cat.leafList, 'ratio', settings.majorPerCategory, leafRecency, seed + idx * 11, usedLeaves);
       const chosen = ranked[0];
       if (!chosen) return;
@@ -623,7 +665,10 @@
       majorItems.push(makeAutoMajorItem(cat, chosen, settings.majorPerCategory, slotId, solvedMap));
     });
 
-    majorItems.sort((a, b) => catRank(a.link.category) - catRank(b.link.category));
+    majorItems.sort((a, b) =>
+      pinRank(a.link.category) - pinRank(b.link.category) ||
+      catRank(a.link.category) - catRank(b.link.category)
+    );
     result.push(...majorItems);
     return result;
   }
@@ -898,6 +943,30 @@
         }
       }
 
+      const pinnedList = settings.pinnedMajorCategories || [];
+      if (settings.autoEnabled && pinnedList.length) {
+        const {majorCats} = collectCatalogProgress();
+        const eligiblePinned = new Set(
+          majorCats.filter(c => c.empty > 0 && pinnedList.includes(c.category)).map(c => c.category)
+        );
+        const currentMajorCats = new Set(
+          day.items
+            .filter(it => it.auto && it.autoGroup === '전공' && it.link?.kind === 'scope')
+            .map(it => it.link.category)
+        );
+        const missingPinned = Array.from(eligiblePinned).some(cat => !currentMajorCats.has(cat));
+        const hasUnstartedMajor = day.items.some(
+          it => it.auto && it.autoGroup === '전공' && !evalItem(it).done && evalItem(it).current === 0
+        );
+        if (missingPinned && hasUnstartedMajor) {
+          const customItems = day.items.filter(it => !it.auto);
+          const keepAuto = day.items.filter(it => it.auto && (evalItem(it).done || evalItem(it).current > 0));
+          const rebuiltAuto = buildAutoPlanItems(today, day.solved, {keepCompleted: keepAuto});
+          day.items = [...rebuiltAuto, ...customItems];
+          dayChanged = true;
+        }
+      }
+
       if (dayChanged) {
         recomputeAutoCounts(day);
         saveDay(day);
@@ -1037,12 +1106,20 @@
     return true;
   }
 
-  function updateSettings(patch) {
+  function updateSettings(patch, opts = {}) {
     const prev = settings;
     const next = normalizeSettings({...settings, ...patch});
-    const changed = Object.keys(next).some(k => next[k] !== prev[k]);
+    const pinnedChanged = !arraysEqual(next.pinnedMajorCategories, prev.pinnedMajorCategories);
+    const changed = pinnedChanged ||
+      next.resetHour !== prev.resetHour ||
+      next.autoEnabled !== prev.autoEnabled ||
+      next.psatPerCategory !== prev.psatPerCategory ||
+      next.majorSubjectCount !== prev.majorSubjectCount ||
+      next.majorPerCategory !== prev.majorPerCategory ||
+      next.planVersion !== prev.planVersion;
     if (!changed) return getSettings();
     const autoPlanChanged =
+      pinnedChanged ||
       next.autoEnabled !== prev.autoEnabled ||
       next.psatPerCategory !== prev.psatPerCategory ||
       next.majorSubjectCount !== prev.majorSubjectCount ||
@@ -1059,14 +1136,39 @@
       if (!next.autoEnabled) {
         day.items = customItems;
       } else {
-        const completedAuto = day.items.filter(it => it.auto && evalItem(it).done);
-        const rebuiltAuto = buildAutoPlanItems(today, day.solved, {keepCompleted: completedAuto});
+        const keepAuto = day.items.filter(it =>
+          it.auto && (evalItem(it).done || (opts.preserveInProgress && evalItem(it).current > 0))
+        );
+        const rebuiltAuto = buildAutoPlanItems(today, day.solved, {keepCompleted: keepAuto});
         day.items = [...rebuiltAuto, ...customItems];
       }
       recomputeAutoCounts(day);
       saveDay(day);
     }
     return getSettings();
+  }
+
+  function togglePinnedMajor(category) {
+    const name = String(category || '').trim();
+    if (!name) return {ok: false, reason: 'invalid', settings: getSettings()};
+    const current = [...(settings.pinnedMajorCategories || [])];
+    const idx = current.indexOf(name);
+    if (idx >= 0) {
+      current.splice(idx, 1);
+      const updated = updateSettings({pinnedMajorCategories: current}, {preserveInProgress: true});
+      return {ok: true, pinned: false, settings: updated};
+    }
+    if (current.length >= settings.majorSubjectCount) {
+      return {ok: false, reason: 'limit', max: settings.majorSubjectCount, settings: getSettings()};
+    }
+    current.push(name);
+    const orderList = deps?.order || [];
+    current.sort((a, b) => {
+      const ia = orderList.indexOf(a), ib = orderList.indexOf(b);
+      return (ia < 0 ? orderList.length : ia) - (ib < 0 ? orderList.length : ib) || a.localeCompare(b, 'ko');
+    });
+    const updated = updateSettings({pinnedMajorCategories: current}, {preserveInProgress: true});
+    return {ok: true, pinned: true, settings: updated};
   }
 
   function setResetHour(hour) {
@@ -1294,7 +1396,7 @@
     invalidateVirtualCache();
     swapHistory.clear();
     regenCount = 0;
-    settings = {...DEFAULT_SETTINGS};
+    settings = {...DEFAULT_SETTINGS, pinnedMajorCategories: [...DEFAULT_PINNED_MAJOR]};
     if (!deps) return;
     const savedSettings = deps.read(deps.prefix + SETTINGS_KEY, null);
     if (savedSettings && typeof savedSettings === 'object') {
@@ -1333,7 +1435,7 @@
     invalidateVirtualCache();
     swapHistory.clear();
     regenCount = 0;
-    settings = {...DEFAULT_SETTINGS};
+    settings = {...DEFAULT_SETTINGS, pinnedMajorCategories: [...DEFAULT_PINNED_MAJOR]};
     sessionSolved.date = '';
     sessionSolved.map = Object.create(null);
   }
@@ -1352,6 +1454,7 @@
     applyExternalKey,
     getSettings,
     updateSettings,
+    togglePinnedMajor,
     getResetHour,
     setResetHour,
     getKstClock,

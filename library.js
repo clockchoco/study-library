@@ -500,10 +500,15 @@ function totalQuestionProgress(items) {
   }
   return {cur, tgt};
 }
-function renderGoalItemRow(item, interactive) {
+const pinIconSvg = () =>
+  '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M9.8 2.2l4 4-1.1 1.1-1.3-.4-2.5 2.5.4 2.1-1.1 1.1-2.3-2.3-3.1 3.1-.8-.8 3.1-3.1-2.3-2.3 1.1-1.1 2.1.4 2.5-2.5-.4-1.3 1.1-1.1z"/></svg>';
+function renderGoalItemRow(item, interactive, cfg = null) {
   const e = goals.evalItem(item);
   const isScope = item.link?.kind === 'scope';
   const rightOnlyBadge = item.link?.rightOnly ? '<span class="goal-right-tag">정답만</span>' : '';
+  const isMajorAuto = Boolean(item.auto && item.autoGroup === '전공' && isScope && item.link.category);
+  const isPinned = isMajorAuto && Boolean(cfg?.pinnedMajorCategories?.includes(item.link.category));
+  const pinBadge = isPinned ? '<span class="goal-pin-tag">고정</span>' : '';
 
   if (item.type === 'check') {
     const subText = e.done ? '완료됨' : '체크하여 완료';
@@ -527,6 +532,7 @@ function renderGoalItemRow(item, interactive) {
   const unitLabel = item.unit || '';
   const canSolve = Boolean(goals.linkScope(item.link));
   const canSwap = interactive && item.auto && !e.done;
+  const canPin = interactive && isMajorAuto;
 
   let subjTag;
   if (isScope && item.link.category) {
@@ -548,11 +554,11 @@ function renderGoalItemRow(item, interactive) {
     metaParts.push(e.done ? '목표 달성' : `${fmt(Math.max(0, e.target - e.current))}${unitLabel} 남음`);
   }
 
-  return `<div class="goal-row ${e.done ? 'is-done' : ''}">
+  return `<div class="goal-row ${e.done ? 'is-done' : ''}${isPinned ? ' is-pinned' : ''}">
     <div class="goal-row-left">
       ${subjTag}
       <div class="goal-row-main">
-        <div class="goal-row-title"><strong>${esc(item.title)}</strong>${rightOnlyBadge}</div>
+        <div class="goal-row-title"><strong>${esc(item.title)}</strong>${pinBadge}${rightOnlyBadge}</div>
         ${metaParts.length ? `<div class="goal-row-meta">${esc(metaParts.join(' · '))}</div>` : ''}
       </div>
     </div>
@@ -568,8 +574,9 @@ function renderGoalItemRow(item, interactive) {
             </div>`
           : `<span class="goal-readonly-frac"><b>${fmt(e.current)}</b>/${fmt(e.target)}${esc(unitLabel)}</span>`}
       </div>
-      ${interactive && (canSwap || canSolve)
+      ${interactive && (canPin || canSwap || canSolve)
         ? `<div class="goal-row-actions">
+            ${canPin ? `<button class="goal-icon-btn goal-pin-btn ${isPinned ? 'is-pinned' : ''}" data-goal-pin="${esc(item.link.category)}" aria-pressed="${isPinned}" title="${esc(item.link.category)} ${isPinned ? '고정 해제' : '항상 고정'}" aria-label="${esc(item.link.category)} ${isPinned ? '고정 해제' : '항상 고정'}">${pinIconSvg()}</button>` : ''}
             ${canSwap ? `<button class="goal-icon-btn" data-goal-swap="${esc(item.id)}" title="${esc(item.link?.category || '')}의 다른 세부유형으로 바꾸기" aria-label="${esc(item.link?.category || item.title)} 다른 세부유형으로 변경">↻</button>` : ''}
             ${canSolve ? `<button class="${e.done ? 'soft goal-go-done' : 'goal-go-btn'}" data-goal-start="${esc(item.id)}" aria-label="${esc(item.title)} 풀기">${e.done ? '복습' : '풀기'}</button>` : ''}
           </div>`
@@ -583,7 +590,7 @@ function renderGroupedGoalList(items, interactive, cfg) {
   const custom = items.filter(it => !it.auto);
 
   if (!psatAuto.length && !majorAuto.length) {
-    return `<div class="goal-rows">${items.map(it => renderGoalItemRow(it, interactive)).join('')}</div>`;
+    return `<div class="goal-rows">${items.map(it => renderGoalItemRow(it, interactive, cfg)).join('')}</div>`;
   }
 
   const sections = [];
@@ -598,21 +605,28 @@ function renderGroupedGoalList(items, interactive, cfg) {
         </div>
         <div class="goal-group-count"><b>${fmt(s.completed)}/${fmt(s.total)}</b><span>${fmt(q.cur)}/${fmt(q.tgt)}문항</span></div>
       </div>
-      <div class="goal-rows">${psatAuto.map(it => renderGoalItemRow(it, interactive)).join('')}</div>
+      <div class="goal-rows">${psatAuto.map(it => renderGoalItemRow(it, interactive, cfg)).join('')}</div>
     </div>`);
   }
   if (majorAuto.length) {
     const s = goals.summarizeItems(majorAuto);
     const q = totalQuestionProgress(majorAuto);
+    const pinnedSet = new Set(cfg.pinnedMajorCategories || []);
+    const pinnedActive = majorAuto.filter(it => it.link?.category && pinnedSet.has(it.link.category)).length;
+    const majorDesc = pinnedActive > 0
+      ? (pinnedActive >= majorAuto.length
+          ? `고정 ${fmt(majorAuto.length)}과목 · 각 ${fmt(cfg.majorPerCategory)}문항`
+          : `고정 ${fmt(pinnedActive)}과목 + 진행비율 낮은 ${fmt(majorAuto.length - pinnedActive)}과목 · 각 ${fmt(cfg.majorPerCategory)}문항`)
+      : `진행비율 낮은 ${fmt(majorAuto.length)}과목 · 각 ${fmt(cfg.majorPerCategory)}문항`;
     sections.push(`<div class="goal-group">
       <div class="goal-group-bar">
         <div class="goal-group-label">
           <strong>전공</strong>
-          <span>진행비율 낮은 ${fmt(majorAuto.length)}과목 · 각 ${fmt(cfg.majorPerCategory)}문항</span>
+          <span>${majorDesc}</span>
         </div>
         <div class="goal-group-count"><b>${fmt(s.completed)}/${fmt(s.total)}</b><span>${fmt(q.cur)}/${fmt(q.tgt)}문항</span></div>
       </div>
-      <div class="goal-rows">${majorAuto.map(it => renderGoalItemRow(it, interactive)).join('')}</div>
+      <div class="goal-rows">${majorAuto.map(it => renderGoalItemRow(it, interactive, cfg)).join('')}</div>
     </div>`);
   }
   if (custom.length) {
@@ -625,7 +639,7 @@ function renderGroupedGoalList(items, interactive, cfg) {
         </div>
         <div class="goal-group-count"><b>${fmt(s.completed)}/${fmt(s.total)}</b></div>
       </div>
-      <div class="goal-rows">${custom.map(it => renderGoalItemRow(it, interactive)).join('')}</div>
+      <div class="goal-rows">${custom.map(it => renderGoalItemRow(it, interactive, cfg)).join('')}</div>
     </div>`);
   }
   return `<div class="goal-groups">${sections.join('')}</div>`;
@@ -908,13 +922,20 @@ function goalManageModal() {
       }).join('')}</div>`
     : '<p class="muted goal-def-empty">직접 추가한 추가 목표가 없습니다.</p>';
 
+  const majorCats = rangeNames(filtered({group: '전공'}), 'category');
+  const pinnedMajor = new Set(cfg.pinnedMajorCategories || []);
+  const pinChips = majorCats.map(cat => {
+    const active = pinnedMajor.has(cat);
+    return `<button type="button" class="goal-chip goal-pin-chip ${active ? 'active' : ''}" data-goal-pin="${esc(cat)}" aria-pressed="${active}">${active ? pinIconSvg() : ''}<span>${esc(cat)}</span></button>`;
+  }).join('');
+
   modal('공부 목표 설정', `
     <div class="goal-reset-row">
       <label class="goal-checkbox">
         <input id="goal-auto-enabled" type="checkbox" ${cfg.autoEnabled ? 'checked' : ''}>
         <span>진행상황에 따라 매일 자동 배정</span>
       </label>
-      <p class="key-note">PSAT은 과목별(언어논리·자료해석·상황판단)로 푼 문제수가 적은 최하위 세부유형을 1개씩, 전공은 진행비율이 낮은 5개 과목에서 최하위 세부유형을 1개씩 자동 배정합니다.</p>
+      <p class="key-note">PSAT은 과목별(언어논리·자료해석·상황판단)로 푼 문제수가 적은 최하위 세부유형을 1개씩, 전공은 고정한 과목을 우선 포함하고 남은 자리를 진행비율이 낮은 과목으로 채워 최하위 세부유형을 1개씩 자동 배정합니다.</p>
       <div class="goal-auto-grid" ${cfg.autoEnabled ? '' : 'hidden'}>
         <label>PSAT 과목당 (문항)
           <input id="goal-psat-count" type="number" min="1" max="100" value="${cfg.psatPerCategory}">
@@ -925,6 +946,14 @@ function goalManageModal() {
         <label>전공 과목당 (문항)
           <input id="goal-major-count" type="number" min="1" max="100" value="${cfg.majorPerCategory}">
         </label>
+      </div>
+      <div class="goal-pin-box" ${cfg.autoEnabled ? '' : 'hidden'}>
+        <div class="goal-pin-box-head">
+          <span>전공 고정 과목</span>
+          <small>${fmt(pinnedMajor.size)} / ${fmt(cfg.majorSubjectCount)}과목 고정</small>
+        </div>
+        <div class="goal-chip-row">${pinChips}</div>
+        <p class="key-note">선택한 과목은 매일 자동 배정과 ‘다시 배정’에 항상 포함됩니다.</p>
       </div>
     </div>
     <div class="goal-reset-row">
@@ -1624,6 +1653,25 @@ document.addEventListener('click', e => {
     }
     return;
   }
+  if (el.dataset.goalPin && goals) {
+    flushPendingMemo();
+    const cat = el.dataset.goalPin;
+    const inModal = dialog.open && dialog.dataset.kind === 'goals';
+    const res = goals.togglePinnedMajor(cat);
+    if (!res.ok) {
+      if (res.reason === 'limit') toast(`전공 자동 배정 과목 수(${fmt(res.max)}과목)까지 고정할 수 있습니다.`);
+      return;
+    }
+    refreshGoalsSection();
+    if (inModal) {
+      goalManageModal();
+      dialog.querySelector(`[data-goal-pin="${CSS.escape(cat)}"]`)?.focus({preventScroll: true});
+    } else {
+      main.querySelector(`[data-goal-pin="${CSS.escape(cat)}"]`)?.focus({preventScroll: true});
+    }
+    toast(res.pinned ? `‘${cat}’ 과목을 매일 자동 배정에 고정했습니다.` : `‘${cat}’ 과목 고정을 해제했습니다.`);
+    return;
+  }
   if (el.dataset.goalSwap && goals) {
     flushPendingMemo();
     const id = el.dataset.goalSwap;
@@ -1792,6 +1840,8 @@ document.addEventListener('change', e => {
     goals.updateSettings({autoEnabled: el.checked});
     const grid = dialog.querySelector('.goal-auto-grid');
     if (grid) grid.hidden = !el.checked;
+    const pinBox = dialog.querySelector('.goal-pin-box');
+    if (pinBox) pinBox.hidden = !el.checked;
     refreshGoalsSection();
     toast(el.checked ? '진행상황 기반 자동 배정을 켰습니다.' : '자동 배정을 껐습니다.');
     return;
@@ -1806,6 +1856,8 @@ document.addEventListener('change', e => {
       el.id === 'goal-psat-count' ? updated.psatPerCategory :
       el.id === 'goal-major-cats' ? updated.majorSubjectCount : updated.majorPerCategory
     );
+    const pinCountEl = dialog.querySelector('.goal-pin-box-head small');
+    if (pinCountEl) pinCountEl.textContent = `${fmt(updated.pinnedMajorCategories.length)} / ${fmt(updated.majorSubjectCount)}과목 고정`;
     refreshGoalsSection();
     toast('자동 배정 설정을 저장했습니다.');
     return;

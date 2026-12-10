@@ -2473,7 +2473,8 @@ dialog[data-kind="goals"] {
 
 .goal-count-fields[hidden],
 .goal-checkbox[hidden],
-.goal-auto-grid[hidden] {
+.goal-auto-grid[hidden],
+.goal-pin-box[hidden] {
   display:none;
 }
 
@@ -3096,4 +3097,86 @@ dialog[data-kind="goals"] {
   color:#8f4a21;
   border:1px solid #e8c7a9;
   letter-spacing:0;
+}
+
+/* Major Subject Pin Controls in Daily Goals */
+.goal-pin-tag {
+  flex:0 0 auto;
+  display:inline-flex;
+  align-items:center;
+  padding:1px 6px;
+  border-radius:999px;
+  font-size:10.5px;
+  font-weight:750;
+  line-height:1.45;
+  background:#e6efe2;
+  color:var(--forest);
+  border:1px solid #c3d5be;
+}
+
+.goal-pin-btn {
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+}
+
+.goal-pin-btn svg {
+  fill:currentColor;
+  opacity:.48;
+  transition:opacity .12s,transform .12s;
+}
+
+.goal-pin-btn:hover:enabled svg {
+  opacity:.85;
+}
+
+.goal-pin-btn.is-pinned {
+  background:#e5efe1;
+  border-color:#93b08c;
+  color:var(--forest);
+}
+
+.goal-pin-btn.is-pinned svg {
+  opacity:1;
+}
+
+.goal-pin-box {
+  margin-top:14px;
+  padding-top:12px;
+  border-top:1px dashed #d8dfd2;
+}
+
+.goal-pin-box-head {
+  display:flex;
+  align-items:baseline;
+  justify-content:space-between;
+  gap:8px;
+  margin-bottom:8px;
+}
+
+.goal-pin-box-head span {
+  font-size:12.5px;
+  font-weight:750;
+  color:var(--ink);
+}
+
+.goal-pin-box-head small {
+  font-size:11.5px;
+  font-weight:650;
+  color:var(--forest);
+  font-variant-numeric:tabular-nums;
+}
+
+.goal-pin-chip {
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  min-height:31px;
+  padding:4px 10px;
+  font-size:12px;
+}
+
+.goal-pin-chip svg {
+  fill:currentColor;
+  flex:0 0 auto;
 }
