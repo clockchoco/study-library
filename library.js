@@ -32,6 +32,8 @@ let editingGoalId = null, memoTimer = null, rescheduleStudyDay = null;
 let goalFormMode = 'scope', goalReturnToManage = false;
 let goalDraft = {group: '', category: '', topic: '', subtopic: '', target: 10, rightOnly: false, title: '', type: 'check', unit: '회'};
 let current, pool = [], index = 0, listPage = 0, listStatus = '', listed = [];
+let historyTab = '', historyGroup = '', historyCategory = '', historySort = 'recent', historyPage = 0;
+let review = null;
 let editing = false, memoryOnly = false, toastTimer;
 let syncState = 'local';
 let syncReady = false;
@@ -94,10 +96,24 @@ function currentStudyDay() {
   return goals ? goals.getStudyDateKey() : new Date(Date.now() + koreaOffsetMs).toISOString().slice(0, 10);
 }
 function save(answer, {draft = false} = {}) {
-  const day = draft ? records.get(current.id)?.lastSolvedDay : currentStudyDay();
-  const record = day ? {...answer, lastSolvedDay: day} : answer;
+  const prev = records.get(current.id);
+  const day = draft ? prev?.lastSolvedDay : currentStudyDay();
+  const solvedAt = draft ? prev?.solvedAt : Date.now();
+  const record = {...answer};
+  if (day) record.lastSolvedDay = day;
+  if (solvedAt) record.solvedAt = solvedAt;
   records.set(current.id, record);
   persist(entry + current.id, record);
+}
+function resetSingleQuestion(q) {
+  if (!q) return false;
+  const removed = records.delete(q.id);
+  if (removed) {
+    persist(entry + q.id, null);
+    goals?.unrecordSolve?.(q);
+    goals?.invalidateVirtual?.();
+  }
+  return removed;
 }
 function deviceSnapshot() {
   const result = {};
@@ -278,14 +294,228 @@ function refreshTodayCounts() {
   }
 }
 function metrics(s, rateLabel) {
-  return `<div class="metrics">${
-          [[rateLabel, percent(s.done, s.total), '%', '◎', 'sage'],
-           ['풀이 기록', fmt(s.done), '문항', '▤', 'blue'], ['정답', fmt(s.right), '문항', '✓', 'sage'],
-           ['오답', fmt(s.wrong), '문항', '×', 'clay']]
-              .map(
-                  ([label, n, u, icon, c]) => `<div class="metric"><span>${label}</span><i class="${
-                      c}" aria-hidden="true">${icon}</i><strong>${n}<small>${u}</small></strong></div>`)
-              .join('')}</div>`;
+  const cards = [
+    {key: '', label: rateLabel, n: percent(s.done, s.total), u: '%', icon: '◎', tone: 'sage', count: s.done, hint: ''},
+    {key: 'done', label: '풀이 기록', n: fmt(s.done), u: '문항', icon: '▤', tone: 'blue', count: s.done,
+      hint: s.done ? (historyTab === 'done' ? '목록 접기 ▴' : '문항 보기 ▾') : '기록 없음'},
+    {key: 'right', label: '정답', n: fmt(s.right), u: '문항', icon: '✓', tone: 'sage', count: s.right,
+      hint: s.right ? (historyTab === 'right' ? '목록 접기 ▴' : '문항 보기 ▾') : '기록 없음'},
+    {key: 'wrong', label: '오답', n: fmt(s.wrong), u: '문항', icon: '×', tone: 'clay', count: s.wrong,
+      hint: s.wrong ? (historyTab === 'wrong' ? '목록 접기 ▴' : '다시 풀기 ▾') : '오답 없음'}
+  ];
+  return `<div class="metrics">${cards.map(c => {
+    if (!c.key) {
+      return `<div class="metric"><span>${c.label}</span><i class="${c.tone}" aria-hidden="true">${c.icon}</i><strong>${c.n}<small>${c.u}</small></strong></div>`;
+    }
+    const active = historyTab === c.key;
+    const cls = ['metric', 'metric-btn', `metric-${c.key}`, active ? 'is-active' : '',
+      c.key === 'wrong' && c.count > 0 ? 'has-wrong' : ''].filter(Boolean).join(' ');
+    const disabled = !c.count && !active;
+    return `<button type="button" class="${cls}" data-history-tab="${c.key}" aria-expanded="${active}" aria-controls="history-panel" ${disabled ? 'disabled' : ''}>
+      <span>${c.label}</span><i class="${c.tone}" aria-hidden="true">${c.icon}</i><strong>${c.n}<small>${c.u}</small></strong><em class="metric-hint">${c.hint}</em>
+    </button>`;
+  }).join('')}</div>`;
+}
+function questionsForHistory(tabKey) {
+  if (tabKey === 'done') return questions.filter(q => state(q) !== 'empty');
+  if (tabKey === 'right') return questions.filter(q => state(q) === 'right');
+  if (tabKey === 'wrong') return questions.filter(q => state(q) === 'wrong');
+  return [];
+}
+function sortHistoryItems(items, sortMode) {
+  if (sortMode === 'catalog') return items;
+  const indexMap = new Map(items.map((q, i) => [q.id, i]));
+  return [...items].sort((a, b) => {
+    const ra = records.get(a.id), rb = records.get(b.id);
+    const da = ra?.lastSolvedDay || '', db = rb?.lastSolvedDay || '';
+    if (da !== db) return db.localeCompare(da);
+    const ta = Number(ra?.solvedAt) || 0, tb = Number(rb?.solvedAt) || 0;
+    if (ta !== tb) return tb - ta;
+    return indexMap.get(a.id) - indexMap.get(b.id);
+  });
+}
+function formatSolvedDayBadge(day) {
+  if (!day) return '';
+  if (day === currentStudyDay()) return '<span class="history-day is-today">오늘</span>';
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day);
+  const label = m ? `${Number(m[2])}월 ${Number(m[3])}일` : day;
+  return `<span class="history-day">${esc(label)}</span>`;
+}
+function answerComparisonHtml(q, st, r) {
+  const parts = [];
+  if (r?.pick) {
+    parts.push(`<span class="history-pick ${st}">내 답 ${esc(formatAnswerLabel(q, r.pick))}</span>`);
+  } else if (r?.text) {
+    const preview = r.text.length > 28 ? r.text.slice(0, 28) + '…' : r.text;
+    parts.push(`<span class="history-pick ${st}">내 답안: ${esc(preview)}</span>`);
+  }
+  if (q.answer?.length && (st === 'wrong' || !r?.pick)) {
+    parts.push(`<span class="history-ans">정답 ${esc(q.answer.map(v => formatAnswerLabel(q, v)).join(' · '))}</span>`);
+  }
+  if (!parts.length && st === 'pending') {
+    parts.push('<span class="history-pick pending">채점 대기</span>');
+  }
+  return parts.length ? `<div class="history-answers">${parts.join('<span class="history-sep" aria-hidden="true">·</span>')}</div>` : '';
+}
+function currentHistoryFilteredItems() {
+  const allTabItems = questionsForHistory(historyTab);
+  const groups = rangeNames(allTabItems, 'group');
+  if (historyGroup && !groups.includes(historyGroup)) {
+    historyGroup = '';
+    historyCategory = '';
+  }
+  const byGroup = historyGroup ? allTabItems.filter(q => q.group === historyGroup) : allTabItems;
+  const cats = rangeNames(byGroup, 'category');
+  if (historyCategory && !cats.includes(historyCategory)) historyCategory = '';
+  const items = historyCategory ? byGroup.filter(q => q.category === historyCategory) : byGroup;
+  return {allTabItems, groups, byGroup, cats, sorted: sortHistoryItems(items, historySort)};
+}
+function historyPanelSection() {
+  if (!historyTab) return '';
+  const metaMap = {
+    done: {title: '풀이 기록 문항', icon: '▤', tone: 'blue', empty: '풀이 기록이 없습니다.'},
+    right: {title: '정답 문항', icon: '✓', tone: 'sage', empty: '정답으로 기록된 문항이 없습니다.'},
+    wrong: {title: '오답 문항', icon: '×', tone: 'clay', empty: '남은 오답이 없습니다. 틀린 문제를 모두 해결했어요!'}
+  };
+  const meta = metaMap[historyTab];
+  if (!meta) return '';
+  const {allTabItems, groups, byGroup, cats, sorted} = currentHistoryFilteredItems();
+  const isFiltered = Boolean(historyGroup || historyCategory);
+  let subtitle = '';
+  if (!allTabItems.length) {
+    subtitle = meta.empty;
+  } else if (isFiltered) {
+    subtitle = `${fmt(sorted.length)}문항 표시 (전체 ${fmt(allTabItems.length)}문항)`;
+  } else if (historyTab === 'done') {
+    const st = stats(allTabItems);
+    const parts = [`총 ${fmt(allTabItems.length)}문항`, `정답 ${fmt(st.right)}`, `오답 ${fmt(st.wrong)}`];
+    if (st.pending) parts.push(`채점 대기 ${fmt(st.pending)}`);
+    subtitle = parts.join(' · ');
+  } else {
+    subtitle = `총 ${fmt(allTabItems.length)}문항`;
+  }
+
+  const size = 20;
+  const pages = Math.ceil(sorted.length / size);
+  historyPage = pages ? Math.max(0, Math.min(historyPage, pages - 1)) : 0;
+  const start = historyPage * size;
+  const pageItems = sorted.slice(start, start + size);
+
+  const groupOpts = `<option value="">모든 문제집 (${fmt(allTabItems.length)})</option>` +
+    groups.map(g => {
+      const cnt = allTabItems.filter(q => q.group === g).length;
+      return `<option value="${esc(g)}" ${g === historyGroup ? 'selected' : ''}>${esc(g)} (${fmt(cnt)})</option>`;
+    }).join('');
+  const catOpts = `<option value="">모든 과목 (${fmt(byGroup.length)})</option>` +
+    cats.map(c => {
+      const cnt = byGroup.filter(q => q.category === c).length;
+      return `<option value="${esc(c)}" ${c === historyCategory ? 'selected' : ''}>${esc(c)} (${fmt(cnt)})</option>`;
+    }).join('');
+
+  const rowsHtml = pageItems.length
+    ? `<div class="history-list">${pageItems.map(q => {
+        const st = state(q);
+        const r = records.get(q.id);
+        const tone = subjectTone(q.category);
+        const crumb = [q.topic, q.subtopic].filter(Boolean).join(' › ');
+        const stemPreview = isTextQuestion(q) && q.stem ? `<div class="history-stem">${esc(q.stem)}</div>` : '';
+        return `<div class="history-row is-${st}">
+          <button type="button" class="history-row-main" data-history-open="${esc(q.id)}">
+            <div class="history-row-top">
+              <span class="history-subj-pill ${tone}">${esc(q.category)}</span>
+              <span class="history-state ${st}">${stateNames[st]}</span>
+              ${crumb ? `<span class="history-crumb">${esc(crumb)}</span>` : ''}
+              ${formatSolvedDayBadge(r?.lastSolvedDay)}
+            </div>
+            <div class="history-row-title"><strong>${esc(q.exam)} <span>${esc(q.number)}번</span></strong></div>
+            ${stemPreview}
+            ${answerComparisonHtml(q, st, r)}
+          </button>
+          <div class="history-row-actions">
+            <button type="button" class="soft history-open-btn" data-history-open="${esc(q.id)}">보기</button>
+            <button type="button" class="history-retry-btn${st === 'wrong' ? ' is-wrong' : ''}" data-history-retry="${esc(q.id)}">다시 풀기</button>
+          </div>
+        </div>`;
+      }).join('')}</div>`
+    : `<div class="history-empty"><p>${esc(meta.empty)}</p></div>`;
+
+  const pagerHtml = pages > 1
+    ? `<div class="history-pager">
+        <button type="button" class="soft" data-act="history-prev" ${historyPage === 0 ? 'disabled' : ''}>← 이전</button>
+        <span>${fmt(historyPage + 1)} / ${fmt(pages)} 페이지 · 총 ${fmt(sorted.length)}문항</span>
+        <button type="button" class="soft" data-act="history-next" ${historyPage + 1 >= pages ? 'disabled' : ''}>다음 →</button>
+      </div>`
+    : '';
+
+  const startBtn = sorted.length
+    ? (historyTab === 'wrong'
+        ? `<button type="button" class="history-retry-all" data-history-start="retry">오답 ${fmt(sorted.length)}문항 연속 다시 풀기 →</button>`
+        : `<button type="button" class="soft" data-history-start="view">목록대로 보기 →</button>`)
+    : '';
+
+  return `<div class="panel history-panel is-${historyTab}" id="history-panel" role="region" aria-label="${esc(meta.title)}">
+    <div class="history-head">
+      <div class="history-head-left">
+        <i class="history-badge-icon ${meta.tone}" aria-hidden="true">${meta.icon}</i>
+        <div>
+          <h3>${esc(meta.title)}</h3>
+          <p class="history-sub">${esc(subtitle)}</p>
+        </div>
+      </div>
+      <div class="history-head-actions">
+        ${startBtn}
+        <button type="button" class="soft history-close-btn" data-act="history-close">닫기</button>
+      </div>
+    </div>
+    ${allTabItems.length ? `<div class="history-tools">
+      <label>문제집<select id="history-group">${groupOpts}</select></label>
+      <label>과목·영역<select id="history-category">${catOpts}</select></label>
+      <label>정렬<select id="history-sort">
+        <option value="recent" ${historySort === 'recent' ? 'selected' : ''}>최근 풀이순</option>
+        <option value="catalog" ${historySort === 'catalog' ? 'selected' : ''}>과목·번호순</option>
+      </select></label>
+    </div>` : ''}
+    ${rowsHtml}
+    ${pagerHtml}
+  </div>`;
+}
+function renderHomeProgress() {
+  const s = stats(questions);
+  return `<div class="section-title">
+      <div class="progress-heading"><h2 id="home-progress-title">전체 학습 현황</h2>${todayCount(s, 'all')}</div>
+      <button class="range-reset" data-reset="all" ${s.done ? '' : 'disabled'}>전체 기록 초기화</button></div>
+      ${metrics(s, '전체 진도')}
+      ${historyPanelSection()}`;
+}
+function refreshHomeProgress() {
+  const el = main.querySelector('#home-progress');
+  if (el) el.innerHTML = renderHomeProgress();
+}
+function startHistoryReview(targetId, {retrySession = false, resetTarget = false} = {}) {
+  const {sorted} = currentHistoryFilteredItems();
+  if (!sorted.length) {
+    toast('표시할 문항이 없습니다.');
+    return;
+  }
+  const target = (targetId && sorted.find(q => q.id === targetId)) || sorted[0];
+  if (resetTarget) resetSingleQuestion(target);
+  const title = historyTab === 'wrong'
+    ? (retrySession ? '오답 다시 풀기' : '오답 문항')
+    : historyTab === 'right' ? '정답 문항' : '풀이 기록';
+  const scopeParts = [historyGroup, historyCategory].filter(Boolean);
+  const subtitle = scopeParts.length
+    ? `${scopeParts.join(' · ')} (${fmt(sorted.length)}문항)`
+    : `전체 ${fmt(sorted.length)}문항`;
+  review = {
+    mode: historyTab,
+    retry: retrySession,
+    title,
+    subtitle,
+    ids: sorted.map(q => q.id),
+    answeredIds: new Set(),
+    peekedIds: new Set()
+  };
+  go(target);
 }
 function sheetArt() {
   return `<div class="sheet-art" aria-hidden="true"><div class="art-grid"></div><div class="back-sheet"></div><div class="front-sheet"><div class="sheet-edge"><b>Q.</b><i></i></div><div class="ink s1"></div><div class="ink s2"></div><div class="ink s3"></div><div class="sheet-answers"><span>1</span><span>2</span><span>3</span><span>4</span></div></div><div class="pencil"></div></div>`;
@@ -454,6 +684,7 @@ function startGoalScope(item) {
     toast('해당 분류의 문제를 찾지 못했습니다.');
     return;
   }
+  review = null;
   setStudy(sc);
   go(items.find(q => state(q) === 'empty') || items[0]);
 }
@@ -487,6 +718,7 @@ function streakSummaryText(streak, todaySummary) {
   return parts.join(' · ');
 }
 function subjectTone(category) {
+  if (String(category || '').startsWith('[구체계 보완]')) return 'amber';
   const idx = order.indexOf(category);
   return ['sage', 'blue', 'clay', 'plum', 'wheat'][idx >= 0 ? idx % 5 : 0];
 }
@@ -1001,7 +1233,7 @@ function recordGoalSolve(q) {
   }
 }
 function home() {
-  const q = getLast(), visited = byId.has(read(prefix + 'last', null)), s = stats(questions);
+  const q = getLast(), visited = byId.has(read(prefix + 'last', null));
   const date = goals ? goals.formatKoreanDate(currentStudyDay()) : studyDateFormat.format(new Date());
   main.innerHTML = `<div class="title-row"><h1>학습 홈</h1><span class="date">${esc(date)}</span></div>
     <section class="hero"><div class="hero-text"><p class="eyeline"><i></i>${visited ? '최근 학습한 문제' : '첫 번째 문제'}</p>
@@ -1009,10 +1241,7 @@ function home() {
       <p class="hero-meta">${esc(q.exam)} · ${esc(q.number)}번</p>
       <button class="light-btn" data-act="resume">${visited ? '이어서 풀기' : '학습 시작하기'} <span>→</span></button></div>${sheetArt()}</section>
     ${goals ? `<section id="daily-goals" aria-labelledby="daily-goals-title">${dailyGoalsSection()}</section>` : ''}
-    <section id="home-progress" aria-labelledby="home-progress-title"><div class="section-title">
-      <div class="progress-heading"><h2 id="home-progress-title">전체 학습 현황</h2>${todayCount(s, 'all')}</div>
-      <button class="range-reset" data-reset="all" ${s.done ? '' : 'disabled'}>전체 기록 초기화</button></div>
-      ${metrics(s, '전체 진도')}</section>
+    <section id="home-progress" aria-labelledby="home-progress-title">${renderHomeProgress()}</section>
     <section id="range-library" aria-labelledby="library-heading">${rangeLibrary()}</section>`;
 }
 // Reader
@@ -1031,6 +1260,7 @@ function setStudy(s, remember = true) {
   if (remember) persist(prefix + 'scope', study);
 }
 function startScope(s) {
+  review = null;
   setStudy(s);
   const items = filtered(s);
   go(items.find(q => q.id === getLast().id) || items.find(q => state(q) === 'empty') || items[0]);
@@ -1115,9 +1345,17 @@ function paperBodyHtml(q) {
               .join(
                   '')}</div><div class="image-error" hidden>문제 이미지를 불러오지 못했습니다. <button class="text-btn" data-act="reload">다시 시도</button></div>`;
 }
+function isReviewBlind(q) {
+  return Boolean(
+    review?.retry && q && review.ids.includes(q.id) &&
+    records.has(q.id) && !review.answeredIds.has(q.id) && !review.peekedIds.has(q.id)
+  );
+}
 function answerArea(q) {
-  const r = records.get(q.id), known = Boolean(q.answer?.length), locked = Boolean(r) && !editing && known;
-  const choices = q.choices ?? 5, result = state(q);
+  const blind = isReviewBlind(q);
+  const stored = records.get(q.id);
+  const r = blind ? null : stored, known = Boolean(q.answer?.length), locked = Boolean(r) && !editing && known;
+  const choices = q.choices ?? 5, result = blind ? 'empty' : state(q);
   const ox = isOxQuestion(q);
   const hasTextOpts = isTextQuestion(q) && Array.isArray(q.options) && q.options.length > 0;
   const feedback = r && !editing ?
@@ -1128,6 +1366,9 @@ function answerArea(q) {
                                      '직접 채점한 결과'}</span>${q.source?.key ? officialLink(q.source.key, '공식 정답표') : ''}</div>` :
       '';
   const explanation = r && !editing ? explanationHtml(q) : '';
+  const retryBanner = blind
+    ? `<div class="retry-banner" role="note"><strong>오답 다시 풀기</strong><span>새 답안을 선택하면 기존 오답 기록이 바로 갱신됩니다.</span></div>`
+    : '';
   let choiceHtml = '';
   if (choices) {
     if (ox) {
@@ -1170,8 +1411,11 @@ function answerArea(q) {
     choiceHtml = `<label class="written-label" for="written">내 답안</label><textarea id="written" rows="3" placeholder="답안을 입력하세요.">${
         esc(r?.text || '')}</textarea>`;
   }
-  return `<div class="answer-top"><h2>${ox ? 'O / X 선택' : choices ? '답안 선택' : '서술형 답안'}</h2>${
-      r ? '<button class="text-btn" data-act="retry">다시 풀기</button>' : ''}</div>
+  const topActions = blind
+    ? `<div class="answer-top-actions"><button class="text-btn" data-act="review-peek">이전 기록 보기</button><button class="text-btn" data-act="retry">미풀이로 초기화</button></div>`
+    : (stored ? '<button class="text-btn" data-act="retry">다시 풀기</button>' : '');
+  return `<div class="answer-top"><h2>${ox ? 'O / X 선택' : choices ? '답안 선택' : '서술형 답안'}</h2>${topActions}</div>
+  ${retryBanner}
   ${choiceHtml}
   ${feedback}${explanation}${
       !known ?
@@ -1193,13 +1437,19 @@ function solve(remember = true) {
     id = '';
   }
   current = byId.get(id) || getLast();
-  if (!study.category && !study.group && !read(prefix + 'scope', null))
-    setStudy({group: current.group, category: current.category}, remember);
-  pool = filtered(study);
-  if (!pool.includes(current)) {
-    const resuming = current.id === read(prefix + 'last', null);
-    setStudy(questionScope(current, resuming && study.topic ? scopeDepth(study) : 2), remember || resuming);
+  const inReview = Boolean(review && review.ids.includes(current.id));
+  if (inReview) {
+    pool = review.ids.map(qid => byId.get(qid)).filter(Boolean);
+  } else {
+    review = null;
+    if (!study.category && !study.group && !read(prefix + 'scope', null))
+      setStudy({group: current.group, category: current.category}, remember);
     pool = filtered(study);
+    if (!pool.includes(current)) {
+      const resuming = current.id === read(prefix + 'last', null);
+      setStudy(questionScope(current, resuming && study.topic ? scopeDepth(study) : 2), remember || resuming);
+      pool = filtered(study);
+    }
   }
   index = pool.indexOf(current);
   if (location.hash === '#solve' || location.hash === '#solve/')
@@ -1207,9 +1457,29 @@ function solve(remember = true) {
   if (remember && read(prefix + 'last', null) !== current.id)
     persist(prefix + 'last', current.id);
   const q = current, s = stats(pool);
-  main.innerHTML =
-      `<div class="title-row"><h1>문제 풀기</h1><button class="soft" data-act="filter">문제집 선택 ⌄</button></div><div class="reader-layout">
-  <aside class="reader-aside"><span class="label">선택한 문제집</span><h2>${
+  let asideHtml;
+  if (inReview) {
+    const isWrong = review.mode === 'wrong';
+    const pct = isWrong ? percent(s.right, pool.length) : percent(index + 1, pool.length);
+    const statLine = isWrong
+      ? `<span class="scope-counts"><span class="review-stat-right">정답 전환 ${fmt(s.right)} / ${fmt(pool.length)}문항</span><span>남은 오답 ${fmt(s.wrong)}문항</span></span>`
+      : `<span class="scope-counts"><span>${fmt(index + 1)} / ${fmt(pool.length)}문항</span><span>정답 ${fmt(s.right)} · 오답 ${fmt(s.wrong)}</span></span>`;
+    const solvedBadge = isWrong && s.wrong === 0 && s.right > 0
+      ? '<p class="review-done-note">목록의 오답을 모두 해결했습니다 ✓</p>'
+      : '';
+    asideHtml = `<aside class="reader-aside is-review${isWrong ? ' is-wrong' : ''}">
+      <span class="label review-label${isWrong ? ' is-wrong' : ''}">${esc(review.title)}</span>
+      <h2>${esc(review.subtitle)}</h2>
+      <div class="aside-stats"><b>${pct}%</b>${statLine}</div>
+      <div class="bar" aria-hidden="true"><i style="width:${pct}%"></i></div>
+      ${solvedBadge}
+      <div class="aside-nav"><button class="soft" data-act="prev" aria-label="이전 문제" ${
+          index <= 0 ? 'disabled' : ''}>←</button><button class="soft" data-act="list">문제 목록</button><button class="soft" data-act="next" aria-label="다음 문제" ${
+          index + 1 >= pool.length ? 'disabled' : ''}>→</button></div>
+      <button class="soft wide review-exit-btn" data-act="review-exit">이 과목 문제집으로</button>
+      ${asideGoalsHtml(q)}</aside>`;
+  } else {
+    asideHtml = `<aside class="reader-aside"><span class="label">선택한 문제집</span><h2>${
           esc(scopeName(study))}</h2><div class="aside-stats"><b>${percent(s.done, s.total)}%</b>${
           scopeCounts(s, 'study')}</div>${
           meter(s)}<div class="aside-nav"><button class="soft" data-act="prev" aria-label="이전 문제" ${
@@ -1217,7 +1487,11 @@ function solve(remember = true) {
               'disabled' :
               ''}>←</button><button class="soft" data-act="list">문제 목록</button><button class="soft" data-act="next" aria-label="다음 문제" ${
           index + 1 >= pool.length ? 'disabled' : ''}>→</button></div>
-          <button class="range-reset reader-range-reset" data-reset="study" ${s.done ? '' : 'disabled'}>현재 범위 초기화</button>${asideGoalsHtml(q)}</aside>
+          <button class="range-reset reader-range-reset" data-reset="study" ${s.done ? '' : 'disabled'}>현재 범위 초기화</button>${asideGoalsHtml(q)}</aside>`;
+  }
+  main.innerHTML =
+      `<div class="title-row"><h1>문제 풀기</h1><button class="soft" data-act="filter">문제집 선택 ⌄</button></div><div class="reader-layout">
+  ${asideHtml}
   <div class="reader-column"><article class="question"><div class="question-head"><div class="crumb">${esc([
         q.group, q.category, q.topic, q.subtopic
       ].filter(Boolean).join(' › '))}</div>${questionBadgesHtml(q)}<div class="question-title"><h2>${esc(q.exam)} <span>${
@@ -1350,7 +1624,7 @@ function listModal() {
           listed.slice(start, start + size)
               .map(
                   (q, i) => `<button class="q-row ${q === current ? 'active' : ''}" data-id="${
-                      esc(q.id)}"><small>${fmt(start + i + 1)}</small><span>${esc(q.exam)} ${
+                      esc(q.id)}"><small>${fmt(start + i + 1)}</small><span>${review ? `[${esc(q.category)}] ` : ''}${esc(q.exam)} ${
                       esc(q.number)}번</span><em class="${state(q)}">${stateNames[state(q)]}</em></button>`)
               .join('') ||
           '<p class="muted">이 상태의 문제가 없습니다.</p>'}</div>
@@ -1466,6 +1740,7 @@ function confirmReset() {
     if (items.some(q => q.id === last)) persist(prefix + 'last', null, false);
     if (syncReady) window.LibrarySync.reset(items.map(q => 'item.' + q.id));
     goals?.invalidateVirtual?.();
+    review = null;
   }
   pendingReset = null;
   if (origin !== 'draft') dialog.close();
@@ -1488,6 +1763,7 @@ function action(name, el) {
       deviceAction(name, el);
       break;
     case 'resume':
+      review = null;
       go(getLast());
       break;
     case 'filter':
@@ -1537,13 +1813,43 @@ function action(name, el) {
       solve();
       break;
     case 'retry':
-      if (current && records.delete(current.id)) {
-        persist(entry + current.id, null);
-        goals?.unrecordSolve?.(current);
-        goals?.invalidateVirtual?.();
+      resetSingleQuestion(current);
+      if (review && current) {
+        review.answeredIds?.delete(current.id);
+        review.peekedIds?.delete(current.id);
       }
       editing = false;
       solve();
+      break;
+    case 'review-peek':
+      if (review?.retry && current) {
+        review.peekedIds.add(current.id);
+        solve();
+      }
+      break;
+    case 'review-exit':
+      review = null;
+      if (current) setStudy(questionScope(current, 2));
+      solve();
+      break;
+    case 'history-close': {
+      const prev = historyTab;
+      historyTab = '';
+      refreshHomeProgress();
+      if (prev) main.querySelector(`[data-history-tab="${prev}"]`)?.focus({preventScroll: true});
+      break;
+    }
+    case 'history-prev':
+      if (historyPage > 0) {
+        historyPage--;
+        refreshHomeProgress();
+        main.querySelector('#history-panel')?.scrollIntoView({behavior: 'smooth', block: 'nearest'});
+      }
+      break;
+    case 'history-next':
+      historyPage++;
+      refreshHomeProgress();
+      main.querySelector('#history-panel')?.scrollIntoView({behavior: 'smooth', block: 'nearest'});
       break;
     case 'written': {
       const v = document.querySelector('#written').value.trim();
@@ -1552,6 +1858,10 @@ function action(name, el) {
         break;
       }
       save({text: v});
+      if (review?.retry && current) {
+        review.answeredIds.add(current.id);
+        review.peekedIds.delete(current.id);
+      }
       recordGoalSolve(current);
       solve();
       break;
@@ -1622,6 +1932,33 @@ document.addEventListener('click', e => {
   const el = e.target.closest('button');
   if (!el || el.disabled)
     return;
+  if (el.dataset.historyTab) {
+    flushPendingMemo();
+    const next = el.dataset.historyTab;
+    historyTab = historyTab === next ? '' : next;
+    historyPage = 0;
+    refreshHomeProgress();
+    main.querySelector(`[data-history-tab="${next}"]`)?.focus({preventScroll: true});
+    if (historyTab) {
+      main.querySelector('#history-panel')?.scrollIntoView({behavior: 'smooth', block: 'nearest'});
+    }
+    return;
+  }
+  if (el.dataset.historyStart) {
+    flushPendingMemo();
+    startHistoryReview(null, {retrySession: el.dataset.historyStart === 'retry'});
+    return;
+  }
+  if (el.dataset.historyOpen) {
+    flushPendingMemo();
+    startHistoryReview(el.dataset.historyOpen, {retrySession: false, resetTarget: false});
+    return;
+  }
+  if (el.dataset.historyRetry) {
+    flushPendingMemo();
+    startHistoryReview(el.dataset.historyRetry, {retrySession: false, resetTarget: true});
+    return;
+  }
   if (el.dataset.calDate && goals) {
     flushPendingMemo();
     selectedGoalDate = el.dataset.calDate;
@@ -1769,6 +2106,10 @@ document.addEventListener('click', e => {
   }
   if (el.dataset.choice) {
     save({pick: Number(el.dataset.choice)});
+    if (review?.retry && current) {
+      review.answeredIds.add(current.id);
+      review.peekedIds.delete(current.id);
+    }
     recordGoalSolve(current);
     editing = false;
     solve();
@@ -1780,6 +2121,10 @@ document.addEventListener('click', e => {
     if (input)
       r.text = input.value;
     save(r);
+    if (review?.retry && current) {
+      review.answeredIds.add(current.id);
+      review.peekedIds.delete(current.id);
+    }
     recordGoalSolve(current);
     solve();
   }
@@ -1818,14 +2163,40 @@ document.addEventListener('input', e => {
     persist(entry + current.id, null);
   }
   main.querySelector('.feedback')?.remove();
-  const s = stats(pool), sidebar = main.querySelector('.reader-aside');
-  sidebar.querySelector('.aside-stats').innerHTML =
-      `<b>${percent(s.done, s.total)}%</b>${scopeCounts(s, 'study')}`;
-  sidebar.querySelector('.bar i').style.width = (s.total ? s.done / s.total * 100 : 0) + '%';
-  sidebar.querySelector('[data-reset="study"]').disabled = !s.done;
+  if (!review) {
+    const s = stats(pool), sidebar = main.querySelector('.reader-aside');
+    const asideStats = sidebar?.querySelector('.aside-stats');
+    if (asideStats) asideStats.innerHTML = `<b>${percent(s.done, s.total)}%</b>${scopeCounts(s, 'study')}`;
+    const barFill = sidebar?.querySelector('.bar i');
+    if (barFill) barFill.style.width = (s.total ? s.done / s.total * 100 : 0) + '%';
+    const resetBtn = sidebar?.querySelector('[data-reset="study"]');
+    if (resetBtn) resetBtn.disabled = !s.done;
+  }
 });
 document.addEventListener('change', e => {
   const el = e.target;
+  if (el.id === 'history-group') {
+    historyGroup = el.value;
+    historyCategory = '';
+    historyPage = 0;
+    refreshHomeProgress();
+    main.querySelector('#history-group')?.focus({preventScroll: true});
+    return;
+  }
+  if (el.id === 'history-category') {
+    historyCategory = el.value;
+    historyPage = 0;
+    refreshHomeProgress();
+    main.querySelector('#history-category')?.focus({preventScroll: true});
+    return;
+  }
+  if (el.id === 'history-sort') {
+    historySort = el.value === 'catalog' ? 'catalog' : 'recent';
+    historyPage = 0;
+    refreshHomeProgress();
+    main.querySelector('#history-sort')?.focus({preventScroll: true});
+    return;
+  }
   if (el.hasAttribute('data-goal-input') && goals) {
     const id = el.dataset.goalInput;
     const beforeAll = goals.summarizeItems(goals.getDayView(goals.getStudyDateKey()).items).allDone;
