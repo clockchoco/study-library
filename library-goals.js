@@ -7,11 +7,13 @@
   const DEFAULT_SETTINGS = Object.freeze({
     resetHour: 0,
     autoEnabled: true,
-    psatPerCategory: 10,
-    majorSubjectCount: 5,
-    majorPerCategory: 10,
+    psatPerCategory: 5,
+    majorSubjectCount: 3,
+    majorPerCategory: 5,
+    ncsSubjectCount: 3,
+    ncsPerCategory: 5,
     pinnedMajorCategories: DEFAULT_PINNED_MAJOR,
-    planVersion: 3
+    planVersion: 4
   });
   const SETTINGS_KEY = 'goal.settings';
   const DEF_PREFIX = 'goal.def.';
@@ -108,14 +110,29 @@
   function normalizeSettings(raw) {
     const src = raw && typeof raw === 'object' ? raw : {};
     const ver = Number(src.planVersion) || 1;
-    const rawPsat = ver < 2 && Number(src.psatPerCategory) === 5 ? DEFAULT_SETTINGS.psatPerCategory : src.psatPerCategory;
+    let rawPsat = src.psatPerCategory;
+    let rawMajorCount = src.majorSubjectCount;
+    let rawMajorPer = src.majorPerCategory;
+    let rawNcsCount = src.ncsSubjectCount;
+    let rawNcsPer = src.ncsPerCategory;
+    if (ver < 4) {
+      if (rawPsat === undefined || Number(rawPsat) === 10) rawPsat = DEFAULT_SETTINGS.psatPerCategory;
+      if (rawMajorCount === undefined || Number(rawMajorCount) === 5) rawMajorCount = DEFAULT_SETTINGS.majorSubjectCount;
+      if (rawMajorPer === undefined || Number(rawMajorPer) === 10) rawMajorPer = DEFAULT_SETTINGS.majorPerCategory;
+      if (rawNcsCount === undefined) rawNcsCount = DEFAULT_SETTINGS.ncsSubjectCount;
+      if (rawNcsPer === undefined) rawNcsPer = DEFAULT_SETTINGS.ncsPerCategory;
+    }
+    const majorSubjectCount = clampInt(rawMajorCount, 1, 11, DEFAULT_SETTINGS.majorSubjectCount);
+    const pinnedMajorCategories = normalizePinnedMajor(src.pinnedMajorCategories, ver).slice(0, majorSubjectCount);
     return {
       resetHour: clampInt(src.resetHour, 0, 11, DEFAULT_SETTINGS.resetHour),
       autoEnabled: src.autoEnabled === undefined ? DEFAULT_SETTINGS.autoEnabled : Boolean(src.autoEnabled),
       psatPerCategory: clampInt(rawPsat, 1, 100, DEFAULT_SETTINGS.psatPerCategory),
-      majorSubjectCount: clampInt(src.majorSubjectCount, 1, 11, DEFAULT_SETTINGS.majorSubjectCount),
-      majorPerCategory: clampInt(src.majorPerCategory, 1, 100, DEFAULT_SETTINGS.majorPerCategory),
-      pinnedMajorCategories: normalizePinnedMajor(src.pinnedMajorCategories, ver),
+      majorSubjectCount,
+      majorPerCategory: clampInt(rawMajorPer, 1, 100, DEFAULT_SETTINGS.majorPerCategory),
+      ncsSubjectCount: clampInt(rawNcsCount, 0, 10, DEFAULT_SETTINGS.ncsSubjectCount),
+      ncsPerCategory: clampInt(rawNcsPer, 1, 100, DEFAULT_SETTINGS.ncsPerCategory),
+      pinnedMajorCategories,
       planVersion: DEFAULT_SETTINGS.planVersion
     };
   }
@@ -256,7 +273,7 @@
     const manualDelta = type === 'count' ? clampInt(raw.manualDelta, -99999, 99999, 0) : 0;
     const manualDone = type === 'check' && typeof raw.manualDone === 'boolean' ? raw.manualDone : null;
     const auto = Boolean(raw.auto);
-    const autoGroup = auto && ['PSAT', '전공'].includes(raw.autoGroup) ? raw.autoGroup : '';
+    const autoGroup = auto && ['PSAT', '전공', 'NCS 모듈형'].includes(raw.autoGroup) ? raw.autoGroup : '';
     const reason = typeof raw.reason === 'string' ? raw.reason.slice(0, 80) : '';
     return {id, title, type, target, unit, step, link, autoCount, manualDelta, manualDone, auto, autoGroup, reason};
   }
@@ -422,6 +439,7 @@
   function getRecentHistory(todayKey, lookback = 4) {
     const leafRecency = new Map(); // leafKey -> daysAgo (1 = yesterday)
     const majorCatRecency = new Map(); // category -> daysAgo
+    const ncsCatRecency = new Map(); // category -> daysAgo
     for (let ago = 1; ago <= lookback; ago++) {
       const k = shiftDateKey(todayKey, -ago);
       const day = days.get(k);
@@ -432,10 +450,12 @@
         if (!leafRecency.has(lk)) leafRecency.set(lk, ago);
         if (item.link.group === '전공' && item.link.category && !majorCatRecency.has(item.link.category)) {
           majorCatRecency.set(item.link.category, ago);
+        } else if (item.link.group === 'NCS 모듈형' && item.link.category && !ncsCatRecency.has(item.link.category)) {
+          ncsCatRecency.set(item.link.category, ago);
         }
       }
     }
-    return {leafRecency, majorCatRecency};
+    return {leafRecency, majorCatRecency, ncsCatRecency};
   }
 
   function collectCatalogProgress() {
@@ -447,7 +467,7 @@
     };
     const isSolved = q => deps?.getState ? deps.getState(q) !== 'empty' : Boolean(deps?.records?.has(q.id));
 
-    const groups = {PSAT: new Map(), 전공: new Map()};
+    const groups = {PSAT: new Map(), 전공: new Map(), 'NCS 모듈형': new Map()};
     for (const q of allQs) {
       const gMap = groups[q.group];
       if (!gMap || !q.category || !q.subtopic) continue;
@@ -492,7 +512,8 @@
 
     return {
       psatCats: sortCats(groups.PSAT),
-      majorCats: sortCats(groups.전공)
+      majorCats: sortCats(groups.전공),
+      ncsCats: sortCats(groups['NCS 모듈형'])
     };
   }
 
@@ -582,15 +603,49 @@
     };
   }
 
+  function makeAutoNcsItem(cat, leaf, targetCount, slotId, solvedMap) {
+    const target = Math.min(targetCount, Math.max(1, leaf.empty));
+    const link = {
+      kind: 'scope',
+      group: 'NCS 모듈형',
+      category: leaf.category,
+      topic: leaf.topic,
+      subtopic: leaf.subtopic,
+      rightOnly: false
+    };
+    return {
+      id: slotId,
+      title: leaf.subtopic,
+      type: 'count',
+      target,
+      unit: '문항',
+      step: 1,
+      link,
+      autoCount: computeAutoCount(link, solvedMap),
+      manualDelta: 0,
+      manualDone: null,
+      auto: true,
+      autoGroup: 'NCS 모듈형',
+      reason: `영역 ${pct1(cat.ratio)}% · 분류 ${pct1(leaf.ratio)}%`
+    };
+  }
+
   function buildAutoPlanItems(todayKey, solvedMap, options = {}) {
     if (!settings.autoEnabled || !deps?.questions?.length) return [];
-    const {keepCompleted = [], excludeLeaves = new Set(), excludeMajorCats = new Set(), seedOffset = 0} = options;
-    const {psatCats, majorCats} = collectCatalogProgress();
-    const {leafRecency, majorCatRecency} = getRecentHistory(todayKey, 4);
+    const {
+      keepCompleted = [],
+      excludeLeaves = new Set(),
+      excludeMajorCats = new Set(),
+      excludeNcsCats = new Set(),
+      seedOffset = 0
+    } = options;
+    const {psatCats, majorCats, ncsCats} = collectCatalogProgress();
+    const {leafRecency, majorCatRecency, ncsCatRecency} = getRecentHistory(todayKey, 4);
     const seed = Math.abs(dateDayNumber(todayKey) + seedOffset);
 
     const keptPsatByCat = new Map();
     const keptMajorByCat = new Map();
+    const keptNcsByCat = new Map();
     const usedLeaves = new Set(excludeLeaves);
 
     for (const item of keepCompleted) {
@@ -598,11 +653,12 @@
       usedLeaves.add(leafKeyOf(item.link));
       if (item.autoGroup === 'PSAT') keptPsatByCat.set(item.link.category, item);
       else if (item.autoGroup === '전공') keptMajorByCat.set(item.link.category, item);
+      else if (item.autoGroup === 'NCS 모듈형') keptNcsByCat.set(item.link.category, item);
     }
 
     const result = [];
 
-    // 1. PSAT: 1 leaf per PSAT category (언어논리, 자료해석, 상황판단), lowest solved count first, 10 questions each
+    // 1. PSAT: 1 leaf per PSAT category (언어논리, 자료해석, 상황판단), lowest solved count first
     psatCats.forEach((cat, idx) => {
       const kept = keptPsatByCat.get(cat.category);
       if (kept) {
@@ -670,6 +726,44 @@
       catRank(a.link.category) - catRank(b.link.category)
     );
     result.push(...majorItems);
+
+    // 3. NCS 모듈형: select N areas by lowest progress ratio, 1 leaf subtopic each
+    const ncsTargetCats = settings.ncsSubjectCount;
+    const keptNcsItems = Array.from(keptNcsByCat.values());
+    const remainingNcsSlots = Math.max(0, ncsTargetCats - keptNcsItems.length);
+
+    const selectedNcsCats = remainingNcsSlots > 0
+      ? ncsCats
+          .filter(c => c.empty > 0 && !keptNcsByCat.has(c.category))
+          .map(cat => ({
+            cat,
+            excluded: excludeNcsCats.has(cat.category) ? 1 : 0,
+            recency: ncsCatRecency.get(cat.category) ?? 99,
+            rot: stableHash(`${seed}|ncs|${cat.category}`)
+          }))
+          .sort((a, b) => {
+            if (a.excluded !== b.excluded) return a.excluded - b.excluded;
+            const diff = a.cat.ratio - b.cat.ratio;
+            if (Math.abs(diff) > EPS) return diff;
+            if (a.recency !== b.recency) return b.recency - a.recency;
+            return a.rot - b.rot;
+          })
+          .slice(0, remainingNcsSlots)
+          .map(x => x.cat)
+      : [];
+
+    const ncsItems = [...keptNcsItems.map(it => ({...it, link: {...it.link}}))];
+    selectedNcsCats.forEach((cat, idx) => {
+      const ranked = rankLeaves(cat.leafList, 'ratio', settings.ncsPerCategory, leafRecency, seed + idx * 13, usedLeaves);
+      const chosen = ranked[0];
+      if (!chosen) return;
+      usedLeaves.add(chosen.leafKey);
+      const slotId = `auto_ncs_${catRank(cat.category) + 1}`;
+      ncsItems.push(makeAutoNcsItem(cat, chosen, settings.ncsPerCategory, slotId, solvedMap));
+    });
+
+    ncsItems.sort((a, b) => catRank(a.link.category) - catRank(b.link.category));
+    result.push(...ncsItems);
     return result;
   }
 
@@ -841,10 +935,17 @@
         .map(it => it.link.category)
         .filter(Boolean)
     );
+    const prevUncompletedNcsCats = new Set(
+      day.items
+        .filter(it => it.auto && it.autoGroup === 'NCS 모듈형' && !evalItem(it).done && it.link?.kind === 'scope')
+        .map(it => it.link.category)
+        .filter(Boolean)
+    );
     const newAuto = buildAutoPlanItems(today, day.solved, {
       keepCompleted: completedAuto,
       excludeLeaves: prevUncompletedLeaves,
       excludeMajorCats: prevUncompletedMajorCats,
+      excludeNcsCats: prevUncompletedNcsCats,
       seedOffset: regenCount * 997
     });
     day.items = [...newAuto, ...customItems];
@@ -870,9 +971,11 @@
   function upgradeLegacyState() {
     if (!deps) return false;
     let changed = false;
+    let upgradedFromBeforeV4 = false;
 
     const rawSettings = deps.read(deps.prefix + SETTINGS_KEY, null);
     if (rawSettings && typeof rawSettings === 'object' && (Number(rawSettings.planVersion) || 1) < DEFAULT_SETTINGS.planVersion) {
+      if ((Number(rawSettings.planVersion) || 1) < 4) upgradedFromBeforeV4 = true;
       settings = normalizeSettings(rawSettings);
       persistKey(SETTINGS_KEY, settings);
       changed = true;
@@ -920,32 +1023,33 @@
         }
       }
 
-      if (settings.autoEnabled && settings.psatPerCategory > 5) {
-        const psatUpgradeNeeded = day.items.some(
-          it => it.auto && it.autoGroup === 'PSAT' && it.target === 5 && !evalItem(it).done
-        );
-        if (psatUpgradeNeeded) {
-          const {psatCats} = collectCatalogProgress();
-          const leafEmpty = new Map();
-          for (const cat of psatCats) {
-            for (const leaf of cat.leafList) leafEmpty.set(leaf.leafKey, leaf.empty);
-          }
-          for (const it of day.items) {
-            if (it.auto && it.autoGroup === 'PSAT' && it.target === 5 && !evalItem(it).done && it.link?.kind === 'scope') {
-              const empty = leafEmpty.get(leafKeyOf(it.link)) ?? settings.psatPerCategory;
-              const nextTarget = Math.min(settings.psatPerCategory, Math.max(it.target, empty));
-              if (nextTarget !== it.target) {
-                it.target = nextTarget;
-                dayChanged = true;
-              }
+      const {majorCats, ncsCats} = collectCatalogProgress();
+      const hasEligibleNcs = settings.ncsSubjectCount > 0 && ncsCats.some(c => c.empty > 0);
+      const missingNcs = hasEligibleNcs && !day.items.some(it => it.auto && it.autoGroup === 'NCS 모듈형');
+
+      if (settings.autoEnabled && (upgradedFromBeforeV4 || missingNcs)) {
+        const customItems = day.items.filter(it => !it.auto);
+        const keepAuto = day.items
+          .filter(it => it.auto && (evalItem(it).done || evalItem(it).current > 0))
+          .map(it => {
+            const copy = {...it, link: {...it.link}};
+            const groupTarget = copy.autoGroup === 'PSAT'
+              ? settings.psatPerCategory
+              : copy.autoGroup === '전공'
+                ? settings.majorPerCategory
+                : settings.ncsPerCategory;
+            if (copy.target === 10 && groupTarget < 10) {
+              copy.target = groupTarget;
             }
-          }
-        }
+            return copy;
+          });
+        const rebuiltAuto = buildAutoPlanItems(today, day.solved, {keepCompleted: keepAuto});
+        day.items = [...rebuiltAuto, ...customItems];
+        dayChanged = true;
       }
 
       const pinnedList = settings.pinnedMajorCategories || [];
       if (settings.autoEnabled && pinnedList.length) {
-        const {majorCats} = collectCatalogProgress();
         const eligiblePinned = new Set(
           majorCats.filter(c => c.empty > 0 && pinnedList.includes(c.category)).map(c => c.category)
         );
@@ -995,14 +1099,16 @@
     }
     tried.add(currentLeafKey);
 
-    const {psatCats, majorCats} = collectCatalogProgress();
-    const catList = group === 'PSAT' ? psatCats : majorCats;
+    const {psatCats, majorCats, ncsCats} = collectCatalogProgress();
+    const catList = group === 'PSAT' ? psatCats : group === '전공' ? majorCats : ncsCats;
     const cat = catList.find(c => c.category === category);
     if (!cat) return null;
 
     const {leafRecency} = getRecentHistory(today, 4);
     const seed = Math.abs(dateDayNumber(today));
-    const targetCount = group === 'PSAT' ? settings.psatPerCategory : settings.majorPerCategory;
+    const targetCount = group === 'PSAT'
+      ? settings.psatPerCategory
+      : group === '전공' ? settings.majorPerCategory : settings.ncsPerCategory;
     const mode = group === 'PSAT' ? 'count' : 'ratio';
 
     const otherUsed = new Set(
@@ -1025,7 +1131,9 @@
 
     const replacement = group === 'PSAT'
       ? makeAutoPsatItem(chosen, targetCount, targetItem.id, day.solved)
-      : makeAutoMajorItem(cat, chosen, targetCount, targetItem.id, day.solved);
+      : group === '전공'
+        ? makeAutoMajorItem(cat, chosen, targetCount, targetItem.id, day.solved)
+        : makeAutoNcsItem(cat, chosen, targetCount, targetItem.id, day.solved);
     day.items[idx] = replacement;
     saveDay(day);
     return replacement;
@@ -1116,6 +1224,8 @@
       next.psatPerCategory !== prev.psatPerCategory ||
       next.majorSubjectCount !== prev.majorSubjectCount ||
       next.majorPerCategory !== prev.majorPerCategory ||
+      next.ncsSubjectCount !== prev.ncsSubjectCount ||
+      next.ncsPerCategory !== prev.ncsPerCategory ||
       next.planVersion !== prev.planVersion;
     if (!changed) return getSettings();
     const autoPlanChanged =
@@ -1123,7 +1233,9 @@
       next.autoEnabled !== prev.autoEnabled ||
       next.psatPerCategory !== prev.psatPerCategory ||
       next.majorSubjectCount !== prev.majorSubjectCount ||
-      next.majorPerCategory !== prev.majorPerCategory;
+      next.majorPerCategory !== prev.majorPerCategory ||
+      next.ncsSubjectCount !== prev.ncsSubjectCount ||
+      next.ncsPerCategory !== prev.ncsPerCategory;
     settings = next;
     invalidateVirtualCache();
     persistKey(SETTINGS_KEY, settings);

@@ -694,11 +694,13 @@ function remainingSummaryText(todayView, todaySummary) {
   const pending = todayView.items.filter(it => !goals.evalItem(it).done);
   const psatLeft = pending.filter(it => it.autoGroup === 'PSAT').length;
   const majorLeft = pending.filter(it => it.autoGroup === '전공').length;
-  const customLeft = pending.length - psatLeft - majorLeft;
-  if (psatLeft || majorLeft) {
+  const ncsLeft = pending.filter(it => it.autoGroup === 'NCS 모듈형').length;
+  const customLeft = pending.length - psatLeft - majorLeft - ncsLeft;
+  if (psatLeft || majorLeft || ncsLeft) {
     const parts = [];
     if (psatLeft) parts.push(`PSAT ${psatLeft}`);
     if (majorLeft) parts.push(`전공 ${majorLeft}`);
+    if (ncsLeft) parts.push(`NCS ${ncsLeft}`);
     if (customLeft) parts.push(`추가 ${customLeft}`);
     return parts.join(' · ') + ' 남음';
   }
@@ -741,6 +743,8 @@ function renderGoalItemRow(item, interactive, cfg = null) {
   const isMajorAuto = Boolean(item.auto && item.autoGroup === '전공' && isScope && item.link.category);
   const isPinned = isMajorAuto && Boolean(cfg?.pinnedMajorCategories?.includes(item.link.category));
   const pinBadge = isPinned ? '<span class="goal-pin-tag">고정</span>' : '';
+  const isLegacyCat = Boolean(isScope && item.link.category?.startsWith('[구체계 보완] '));
+  const legacyBadge = isLegacyCat ? '<span class="goal-legacy-tag">구체계 보완</span>' : '';
 
   if (item.type === 'check') {
     const subText = e.done ? '완료됨' : '체크하여 완료';
@@ -769,7 +773,8 @@ function renderGoalItemRow(item, interactive, cfg = null) {
   let subjTag;
   if (isScope && item.link.category) {
     const tone = e.done ? 'is-done' : subjectTone(item.link.category);
-    subjTag = `<span class="goal-subj-pill ${tone}">${e.done ? '✓ ' : ''}${esc(item.link.category)}</span>`;
+    const pillText = isLegacyCat ? item.link.category.slice('[구체계 보완] '.length) : item.link.category;
+    subjTag = `<span class="goal-subj-pill ${tone}" title="${esc(item.link.category)}">${e.done ? '✓ ' : ''}${esc(pillText)}</span>`;
   } else if (e.hasLink) {
     subjTag = `<span class="goal-subj-pill ${e.done ? 'is-done' : 'sage'}">${e.done ? '✓ ' : ''}${esc(goals.linkLabel(item.link))}</span>`;
   } else {
@@ -790,7 +795,7 @@ function renderGoalItemRow(item, interactive, cfg = null) {
     <div class="goal-row-left">
       ${subjTag}
       <div class="goal-row-main">
-        <div class="goal-row-title"><strong>${esc(item.title)}</strong>${pinBadge}${rightOnlyBadge}</div>
+        <div class="goal-row-title"><strong>${esc(item.title)}</strong>${pinBadge}${legacyBadge}${rightOnlyBadge}</div>
         ${metaParts.length ? `<div class="goal-row-meta">${esc(metaParts.join(' · '))}</div>` : ''}
       </div>
     </div>
@@ -819,9 +824,10 @@ function renderGoalItemRow(item, interactive, cfg = null) {
 function renderGroupedGoalList(items, interactive, cfg) {
   const psatAuto = items.filter(it => it.auto && it.autoGroup === 'PSAT');
   const majorAuto = items.filter(it => it.auto && it.autoGroup === '전공');
+  const ncsAuto = items.filter(it => it.auto && it.autoGroup === 'NCS 모듈형');
   const custom = items.filter(it => !it.auto);
 
-  if (!psatAuto.length && !majorAuto.length) {
+  if (!psatAuto.length && !majorAuto.length && !ncsAuto.length) {
     return `<div class="goal-rows">${items.map(it => renderGoalItemRow(it, interactive, cfg)).join('')}</div>`;
   }
 
@@ -859,6 +865,20 @@ function renderGroupedGoalList(items, interactive, cfg) {
         <div class="goal-group-count"><b>${fmt(s.completed)}/${fmt(s.total)}</b><span>${fmt(q.cur)}/${fmt(q.tgt)}문항</span></div>
       </div>
       <div class="goal-rows">${majorAuto.map(it => renderGoalItemRow(it, interactive, cfg)).join('')}</div>
+    </div>`);
+  }
+  if (ncsAuto.length) {
+    const s = goals.summarizeItems(ncsAuto);
+    const q = totalQuestionProgress(ncsAuto);
+    sections.push(`<div class="goal-group">
+      <div class="goal-group-bar">
+        <div class="goal-group-label">
+          <strong>NCS 모듈형</strong>
+          <span>진행비율 낮은 ${fmt(ncsAuto.length)}영역 · 각 ${fmt(cfg.ncsPerCategory)}문항</span>
+        </div>
+        <div class="goal-group-count"><b>${fmt(s.completed)}/${fmt(s.total)}</b><span>${fmt(q.cur)}/${fmt(q.tgt)}문항</span></div>
+      </div>
+      <div class="goal-rows">${ncsAuto.map(it => renderGoalItemRow(it, interactive, cfg)).join('')}</div>
     </div>`);
   }
   if (custom.length) {
@@ -917,7 +937,7 @@ function dailyGoalsSection() {
   } else if (isTodaySelected) {
     listHtml = `<div class="goal-empty">
       <p>오늘 배정된 학습 목표가 없습니다</p>
-      <small>자동 배정을 켜면 PSAT 과목별 ${fmt(cfg.psatPerCategory)}문항 + 전공 ${fmt(cfg.majorSubjectCount)}과목 ${fmt(cfg.majorPerCategory)}문항씩 매일 자동 배정됩니다.</small>
+      <small>자동 배정을 켜면 PSAT 과목별 ${fmt(cfg.psatPerCategory)}문항 + 전공 ${fmt(cfg.majorSubjectCount)}과목 ${fmt(cfg.majorPerCategory)}문항${cfg.ncsSubjectCount ? ` + NCS 모듈형 ${fmt(cfg.ncsSubjectCount)}영역 ${fmt(cfg.ncsPerCategory)}문항` : ''}씩 매일 자동 배정됩니다.</small>
       <div class="goal-empty-actions">
         <button class="primary" data-act="goal-add">+ 학습 주제 고르기</button>
         <button class="soft" data-act="goal-manage">자동 배정 설정</button>
@@ -1167,7 +1187,7 @@ function goalManageModal() {
         <input id="goal-auto-enabled" type="checkbox" ${cfg.autoEnabled ? 'checked' : ''}>
         <span>진행상황에 따라 매일 자동 배정</span>
       </label>
-      <p class="key-note">PSAT은 과목별(언어논리·자료해석·상황판단)로 푼 문제수가 적은 최하위 세부유형을 1개씩, 전공은 고정한 과목을 우선 포함하고 남은 자리를 진행비율이 낮은 과목으로 채워 최하위 세부유형을 1개씩 자동 배정합니다.</p>
+      <p class="key-note">PSAT은 과목별(언어논리·자료해석·상황판단)로 푼 문제수가 적은 최하위 세부유형을 1개씩, 전공은 고정 과목을 우선 포함하고 남은 자리를 진행비율이 낮은 과목으로 채워 1개씩, NCS 모듈형은 진행비율이 낮은 영역에서 최하위 세부 개념을 1개씩 자동 배정합니다.</p>
       <div class="goal-auto-grid" ${cfg.autoEnabled ? '' : 'hidden'}>
         <label>PSAT 과목당 (문항)
           <input id="goal-psat-count" type="number" min="1" max="100" value="${cfg.psatPerCategory}">
@@ -1177,6 +1197,12 @@ function goalManageModal() {
         </label>
         <label>전공 과목당 (문항)
           <input id="goal-major-count" type="number" min="1" max="100" value="${cfg.majorPerCategory}">
+        </label>
+        <label>NCS 선정 영역 수
+          <input id="goal-ncs-cats" type="number" min="0" max="10" value="${cfg.ncsSubjectCount}">
+        </label>
+        <label>NCS 영역당 (문항)
+          <input id="goal-ncs-count" type="number" min="1" max="100" value="${cfg.ncsPerCategory}">
         </label>
       </div>
       <div class="goal-pin-box" ${cfg.autoEnabled ? '' : 'hidden'}>
@@ -2217,18 +2243,28 @@ document.addEventListener('change', e => {
     toast(el.checked ? '진행상황 기반 자동 배정을 켰습니다.' : '자동 배정을 껐습니다.');
     return;
   }
-  if ((el.id === 'goal-psat-count' || el.id === 'goal-major-cats' || el.id === 'goal-major-count') && goals) {
+  if ((el.id === 'goal-psat-count' || el.id === 'goal-major-cats' || el.id === 'goal-major-count' ||
+       el.id === 'goal-ncs-cats' || el.id === 'goal-ncs-count') && goals) {
     const patch = {};
     if (el.id === 'goal-psat-count') patch.psatPerCategory = Number(el.value);
     if (el.id === 'goal-major-cats') patch.majorSubjectCount = Number(el.value);
     if (el.id === 'goal-major-count') patch.majorPerCategory = Number(el.value);
+    if (el.id === 'goal-ncs-cats') patch.ncsSubjectCount = Number(el.value);
+    if (el.id === 'goal-ncs-count') patch.ncsPerCategory = Number(el.value);
     const updated = goals.updateSettings(patch);
     el.value = String(
       el.id === 'goal-psat-count' ? updated.psatPerCategory :
-      el.id === 'goal-major-cats' ? updated.majorSubjectCount : updated.majorPerCategory
+      el.id === 'goal-major-cats' ? updated.majorSubjectCount :
+      el.id === 'goal-major-count' ? updated.majorPerCategory :
+      el.id === 'goal-ncs-cats' ? updated.ncsSubjectCount : updated.ncsPerCategory
     );
-    const pinCountEl = dialog.querySelector('.goal-pin-box-head small');
-    if (pinCountEl) pinCountEl.textContent = `${fmt(updated.pinnedMajorCategories.length)} / ${fmt(updated.majorSubjectCount)}과목 고정`;
+    if (el.id === 'goal-major-cats') {
+      goalManageModal();
+      dialog.querySelector('#goal-major-cats')?.focus({preventScroll: true});
+    } else {
+      const pinCountEl = dialog.querySelector('.goal-pin-box-head small');
+      if (pinCountEl) pinCountEl.textContent = `${fmt(updated.pinnedMajorCategories.length)} / ${fmt(updated.majorSubjectCount)}과목 고정`;
+    }
     refreshGoalsSection();
     toast('자동 배정 설정을 저장했습니다.');
     return;
